@@ -68,7 +68,7 @@ test("IDFC workbook layout shows exact reconciliation and groups the counterpart
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("Statement verified")).toBeVisible({ timeout: 15_000 });
   await expect(dialog.getByText(/IDFC source: 2 transactions/)).toBeVisible();
-  await expect(dialog.getByText(/Converted: 2 transactions/)).toBeVisible();
+  await expect(dialog.getByText(/Ready to import: 2/)).toBeVisible();
   await expect(dialog.getByText("GDM HOSP", { exact: true })).toBeVisible();
   await expect(dialog.getByText("Health", { exact: true }).first()).toBeVisible();
   await expect(dialog.getByRole("button", { name: /Import 2/ })).toBeEnabled();
@@ -329,7 +329,7 @@ test("deleting really does end the account", async ({ page }) => {
 
   await expect(page).toHaveURL(/\/login/, { timeout: 15_000 });
   // And the credentials no longer open anything.
-  await page.getByLabel("Email").fill(email);
+  await page.locator("#email").fill(email);
   await page.getByLabel("Password", { exact: true }).fill(DEFAULT_PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/login/);

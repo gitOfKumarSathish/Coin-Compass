@@ -5,6 +5,14 @@ import { getSpentForCategory } from "../services/reportService";
 import { resolvePeriod, type Period } from "../utils/dateRange";
 import { userId } from "../middleware/auth";
 import { HttpError } from "../middleware/errorHandler";
+import { Category } from "../models/Category";
+
+async function assertCategoryOwned(categoryId: unknown, uid: string): Promise<void> {
+  if (!categoryId) return;
+  if (!(await Category.exists({ _id: categoryId, user: uid }))) {
+    throw new HttpError(400, "Category not found", "CATEGORY_NOT_FOUND");
+  }
+}
 
 const periodMap: Record<string, Period> = {
   weekly: "week",
@@ -53,6 +61,7 @@ export async function listBudgets(req: Request, res: Response) {
 export async function createBudget(req: Request, res: Response) {
   const uid = userId(req);
   const data = budgetSchema.parse(req.body);
+  await assertCategoryOwned(data.category, uid);
   const budget = await Budget.create({ ...data, user: uid });
   const populated = await budget.populate("category", "name color icon type");
   res.status(201).json(await withProgress(uid, populated.toObject() as never));
@@ -61,6 +70,7 @@ export async function createBudget(req: Request, res: Response) {
 export async function updateBudget(req: Request, res: Response) {
   const uid = userId(req);
   const data = budgetUpdateSchema.parse(req.body);
+  await assertCategoryOwned(data.category, uid);
   const budget = await Budget.findOneAndUpdate({ _id: req.params.id, user: uid }, data, {
     new: true,
   }).populate("category", "name color icon type");

@@ -20,12 +20,16 @@ const ROUTES = [
   "/budgets",
   "/goals",
   "/net-worth",
+  "/stocks",
+  "/funds",
   "/loans",
   "/credits",
   "/gold",
   "/calendar",
   "/recurring",
   "/categories",
+  "/insights",
+  "/notifications",
   "/settings",
 ];
 

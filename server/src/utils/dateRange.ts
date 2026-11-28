@@ -33,8 +33,15 @@ export function addDays(d: Date, n: number): Date {
 }
 
 export function addMonths(d: Date, n: number): Date {
-  const x = new Date(d);
-  x.setMonth(x.getMonth() + n);
+  const source = new Date(d);
+  const sourceDay = source.getDate();
+  const targetMonth = new Date(source.getFullYear(), source.getMonth() + n, 1);
+  const targetLastDay = new Date(targetMonth.getFullYear(), targetMonth.getMonth() + 1, 0).getDate();
+  // Clamp an impossible day. Recurring schedules calculate every occurrence
+  // from their original start date so this clamp never shifts later months.
+  const day = Math.min(sourceDay, targetLastDay);
+  const x = new Date(source);
+  x.setFullYear(targetMonth.getFullYear(), targetMonth.getMonth(), day);
   return x;
 }
 

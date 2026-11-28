@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { AmountInput } from "@/components/common/AmountInput";
 import { Label } from "@/components/ui/label";
@@ -95,6 +96,7 @@ export function HoldingFormDialog({ open, onOpenChange, holding }: Props) {
   // The standing order that feeds this deposit — one fact, described here rather
   // than assembled by hand on the Recurring page.
   const [instalment, setInstalment] = useState<InstalmentState>(NO_INSTALMENT);
+  const [trackAsGoal, setTrackAsGoal] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -108,6 +110,7 @@ export function HoldingFormDialog({ open, onOpenChange, holding }: Props) {
     setMaturityDate(toDateInput(holding?.maturityDate));
     setRate(holding?.interestRate != null ? String(holding.interestRate) : "");
     setMaturityValue(holding?.maturityValue != null ? String(holding.maturityValue) : "");
+    setTrackAsGoal(Boolean(holding?.trackedAsGoal));
     const sched = holding?.instalment ?? null;
     setInstalment(
       sched
@@ -211,6 +214,9 @@ export function HoldingFormDialog({ open, onOpenChange, holding }: Props) {
       interestRate: rate === "" ? null : Number(rate),
       maturityValue: maturityValue === "" ? null : Number(maturityValue),
       ...(showsInstalment ? { instalment: instalmentPayload } : {}),
+      ...(subtype === "recurring_deposit" && instalment.on && Number(instalment.termCount) > 0
+        ? { trackAsGoal }
+        : {}),
       // Facts about the deposit, not about the schedule — the term is what the
       // bank agreed to, and the payout account is where it all comes back.
       termCount: instalment.termCount === "" ? null : Number(instalment.termCount),
@@ -459,6 +465,19 @@ export function HoldingFormDialog({ open, onOpenChange, holding }: Props) {
               required={subtype === "recurring_deposit"}
               matures={MATURING_SUBTYPES.includes(subtype)}
             />
+          )}
+          {subtype === "recurring_deposit" && instalment.on && Number(instalment.termCount) > 0 && (
+            <div className="flex items-start gap-3 rounded-lg border p-3">
+              <Switch
+                id="holding-track-as-goal"
+                checked={trackAsGoal}
+                onCheckedChange={setTrackAsGoal}
+              />
+              <div className="space-y-1">
+                <Label htmlFor="holding-track-as-goal">{t("instalment.trackAsGoal")}</Label>
+                <p className="text-xs text-muted-foreground">{t("instalment.trackAsGoalHint")}</p>
+              </div>
+            </div>
           )}
 
           {isEdit && holding && <RecordMeta createdAt={holding.createdAt} updatedAt={holding.updatedAt} />}

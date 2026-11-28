@@ -13,6 +13,14 @@ import {
 import { userId } from "../middleware/auth";
 import { assertGoalTakesContributions } from "../services/goalService";
 import { HttpError } from "../middleware/errorHandler";
+import { Loan } from "../models/Loan";
+
+async function assertLoanOwned(loanId: unknown, uid: string): Promise<void> {
+  if (!loanId) return;
+  if (!(await Loan.exists({ _id: loanId, user: uid }))) {
+    throw new HttpError(400, "Loan not found", "LOAN_NOT_FOUND");
+  }
+}
 
 const populate = [
   { path: "account", select: "name color icon currency" },
@@ -28,7 +36,7 @@ function withUpcoming(item: Record<string, unknown>) {
   return {
     ...item,
     upcoming: previewOccurrences(
-      item as { frequency: string; interval: number; nextRun: Date; endDate: Date | null },
+      item as { frequency: string; interval: number; startDate: Date; nextRun: Date; endDate: Date | null },
       5
     ),
   };
@@ -44,6 +52,7 @@ export async function listRecurring(req: Request, res: Response) {
 
 export async function createRecurring(req: Request, res: Response) {
   const data = recurringSchema.parse(req.body);
+  await assertLoanOwned(data.loan, userId(req));
   await assertGoalTakesContributions(data.goal, userId(req));
   if (!data.nextRun) data.nextRun = data.startDate;
   if (data.type !== "transfer") data.toAccount = null;
@@ -57,6 +66,7 @@ export async function updateRecurring(req: Request, res: Response) {
   const data = recurringUpdateSchema.parse(req.body);
   const item = await RecurringTransaction.findOne({ _id: req.params.id, user: userId(req) });
   if (!item) throw new HttpError(404, "Recurring transaction not found");
+  await assertLoanOwned(data.loan, userId(req));
   if (data.goal !== undefined) await assertGoalTakesContributions(data.goal, userId(req));
 
   if (data.type && data.type !== "transfer") data.toAccount = null;

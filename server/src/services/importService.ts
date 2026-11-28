@@ -160,10 +160,30 @@ const CATEGORY_COLORS = [
 ];
 
 function parseAmount(raw: string): number {
-  // strip currency symbols, spaces and thousands separators; keep digits, dot, minus
-  const cleaned = raw.replace(/[^0-9.-]/g, "");
+  const value = raw.trim();
+  if (!value) return NaN;
+  const parenthesizedNegative = /^\(.*\)$/.test(value);
+  let cleaned = value.replace(/[^0-9,.-]/g, "");
+  const negative = parenthesizedNegative || cleaned.startsWith("-");
+  cleaned = cleaned.replace(/-/g, "");
+  const comma = cleaned.lastIndexOf(",");
+  const dot = cleaned.lastIndexOf(".");
+  if (comma >= 0 && dot >= 0) {
+    // The last separator is the decimal mark; the other is grouping.
+    const decimal = Math.max(comma, dot);
+    const integer = cleaned.slice(0, decimal).replace(/[,.]/g, "");
+    const fraction = cleaned.slice(decimal + 1).replace(/[,.]/g, "");
+    cleaned = `${integer}.${fraction}`;
+  } else if (comma >= 0) {
+    // A three-digit tail is a thousands group (1,234); otherwise treat comma
+    // as a decimal mark (1234,56), common in semicolon-delimited CSV exports.
+    const groups = cleaned.split(",");
+    const groupedThousands = /^\d{1,3}$/.test(groups[0]) && groups.slice(1).every((g) => /^\d{3}$/.test(g));
+    cleaned = groupedThousands ? groups.join("") : `${groups.slice(0, -1).join("")}.${groups.at(-1)}`;
+  }
   const n = Number(cleaned);
-  return Number.isFinite(n) ? Math.abs(n) : NaN;
+  if (!Number.isFinite(n)) return NaN;
+  return negative ? -n : n;
 }
 
 function parseDate(raw: string): Date | null {
@@ -537,8 +557,8 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
     if (bankStatement && /^(\*|opening balance|closing balance|brought forward|carried forward)/i.test(cell("note"))) continue;
     let signedAmount = bankStatement && bankAdapter!.signedAmount ? Number(cell("signedAmount").replace(/[^0-9.-]/g, "")) : null;
     if (signedAmount !== null && bankAdapter!.directionColumn && /^(?:DEBIT|DR)$/i.test(cell("direction"))) signedAmount = -Math.abs(signedAmount);
-    const bankDebit = bankStatement ? signedAmount !== null ? Math.max(0, -signedAmount) : parseAmount(cell("withdrawal")) : 0;
-    const bankCredit = bankStatement ? signedAmount !== null ? Math.max(0, signedAmount) : parseAmount(cell("deposit")) : 0;
+    const bankDebit = bankStatement ? signedAmount !== null ? Math.max(0, -signedAmount) : Math.abs(parseAmount(cell("withdrawal"))) : 0;
+    const bankCredit = bankStatement ? signedAmount !== null ? Math.max(0, signedAmount) : Math.abs(parseAmount(cell("deposit"))) : 0;
     if (bankStatement && bankDebit === 0 && bankCredit === 0) continue;
     if (bankStatement) {
       preview.sourceTotal += 1;
@@ -734,28 +754,30 @@ async function importRows(
     categories.map((c) => [`${c.type}:${c.name.trim().toLowerCase()}`, c._id as Types.ObjectId])
   );
 
-  const createdAccounts: string[] = [];
-  const createdCategories: string[] = [];
+  // Resolve new names to temporary ids while validating rows. Persisting them here
+  // used to leave orphan accounts/categories behind when the row later failed.
+  const pendingAccounts = new Map<string, { _id: Types.ObjectId; user: Types.ObjectId; name: string; type: "cash" }>();
+  const pendingCategories = new Map<string, { _id: Types.ObjectId; user: Types.ObjectId; name: string; type: string; color: string }>();
 
   async function resolveAccount(name: string): Promise<Types.ObjectId> {
     const key = name.trim().toLowerCase();
     const existing = accountByName.get(key);
     if (existing) return existing;
-    const acc = await Account.create({ user, name: name.trim(), type: "cash" });
-    accountByName.set(key, acc._id as Types.ObjectId);
-    createdAccounts.push(name.trim());
-    return acc._id as Types.ObjectId;
+    const id = new Types.ObjectId();
+    pendingAccounts.set(String(id), { _id: id, user, name: name.trim(), type: "cash" });
+    accountByName.set(key, id);
+    return id;
   }
 
   async function resolveCategory(name: string, type: string): Promise<Types.ObjectId> {
     const key = `${type}:${name.trim().toLowerCase()}`;
     const existing = categoryByKey.get(key);
     if (existing) return existing;
-    const color = CATEGORY_COLORS[createdCategories.length % CATEGORY_COLORS.length];
-    const cat = await Category.create({ user, name: name.trim(), type, color });
-    categoryByKey.set(key, cat._id as Types.ObjectId);
-    createdCategories.push(name.trim());
-    return cat._id as Types.ObjectId;
+    const color = CATEGORY_COLORS[pendingCategories.size % CATEGORY_COLORS.length];
+    const id = new Types.ObjectId();
+    pendingCategories.set(String(id), { _id: id, user, name: name.trim(), type, color });
+    categoryByKey.set(key, id);
+    return id;
   }
 
   const failed: { row: number; error: string }[] = [];
@@ -848,35 +870,61 @@ async function importRows(
   }
 
   let batchId: Types.ObjectId | null = null;
+  let createdAccounts: string[] = [];
+  let createdCategories: string[] = [];
   if (docs.length) {
     batchId = new Types.ObjectId();
-    const batch = await ImportBatch.create({
-      _id: batchId,
-      user,
-      fileName: fileName.slice(0, 255),
-      total: rows.length - 1,
-      imported: docs.length,
-      failed: failed.length,
-      status: "processing",
-    });
+    const usedAccounts = new Set(docs.flatMap((doc) => [String(doc.account), ...(doc.toAccount ? [String(doc.toAccount)] : [])]));
+    const usedCategories = new Set(docs.flatMap((doc) => doc.category ? [String(doc.category)] : []));
+    const accountDocs = [...pendingAccounts.values()].filter((a) => usedAccounts.has(String(a._id)));
+    const categoryDocs = [...pendingCategories.values()].filter((c) => usedCategories.has(String(c._id)));
     for (const doc of docs) doc.importBatch = batchId;
     try {
+      if (accountDocs.length) await Account.insertMany(accountDocs);
+      if (categoryDocs.length) await Category.insertMany(categoryDocs);
+      createdAccounts = accountDocs.map((a) => a.name);
+      createdCategories = categoryDocs.map((c) => c.name);
+      const batch = await ImportBatch.create({
+        _id: batchId,
+        user,
+        fileName: fileName.slice(0, 255),
+        total: rows.length - 1,
+        imported: docs.length,
+        failed: failed.length,
+        status: "processing",
+      });
       await Transaction.insertMany(docs);
       batch.status = "complete";
       await batch.save();
       if (learnedToSave.size) {
-        await ImportCategoryRule.bulkWrite([...learnedToSave.values()].map((rule) => ({
-          updateOne: {
-            // Shared, global consensus memory: write only after a confirmed import.
-            filter: { user: null, type: rule.type, currency: rule.currency, merchantKey: rule.merchantKey, bank: rule.bank },
-            update: { $set: { category: null, categoryName: rule.categoryName } },
-            upsert: true,
-          },
-        })));
+        try {
+          await ImportCategoryRule.bulkWrite([...learnedToSave.values()].map((rule) => ({
+            updateOne: {
+              // Shared, global consensus memory: write only after a confirmed import.
+              filter: { user: null, type: rule.type, currency: rule.currency, merchantKey: rule.merchantKey, bank: rule.bank },
+              update: { $set: { category: null, categoryName: rule.categoryName } },
+              upsert: true,
+            },
+          })));
+        } catch (error) {
+          // The import is already committed; optional shared categorization memory
+          // must not turn a successful financial import into an error response.
+          console.error("[import] could not save learned category rules", error);
+        }
       }
     } catch (error) {
-      batch.status = "incomplete";
-      await batch.save();
+      // Compensate every document written by this import. MongoDB deployments
+      // without replica-set transactions can still reject insertMany after some
+      // writes, so the batch and temporary reference documents are cleaned too.
+      const cleanup = await Promise.allSettled([
+        Transaction.deleteMany({ user, importBatch: batchId }),
+        Category.deleteMany({ user, _id: { $in: categoryDocs.map((c) => c._id) } }),
+        Account.deleteMany({ user, _id: { $in: accountDocs.map((a) => a._id) } }),
+        ImportBatch.deleteOne({ _id: batchId, user }),
+      ]);
+      for (const result of cleanup) {
+        if (result.status === "rejected") console.error("[import] compensating cleanup failed", result.reason);
+      }
       throw error;
     }
   }

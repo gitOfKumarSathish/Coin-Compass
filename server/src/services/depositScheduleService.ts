@@ -60,7 +60,7 @@ export function termEndDate(
   termCount: number
 ): Date {
   let end = new Date(start);
-  for (let i = 1; i < Math.max(1, termCount); i += 1) end = advance(end, frequency, interval);
+  for (let i = 1; i < Math.max(1, termCount); i += 1) end = advance(end, frequency, interval, start);
   return end;
 }
 
@@ -256,7 +256,7 @@ export function termFromEnd(
   // long deposit.
   while (at <= end && count < 600) {
     count += 1;
-    at = advance(at, frequency, interval);
+    at = advance(at, frequency, interval, start);
   }
   return count;
 }

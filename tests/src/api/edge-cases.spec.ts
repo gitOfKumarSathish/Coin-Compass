@@ -90,11 +90,33 @@ describe("Transactions & Accounts — invariants", () => {
   // BUG B3 — a transaction's currency is independent of its account's currency, and
   // balances sum raw amounts across currencies. A USD expense on an INR account is
   // summed as if it were INR. Intent: reject (or convert) a mismatched currency.
-  it.fails("[BUG B3] a transaction whose currency differs from its account should be rejected", async () => {
+  it("[fixed B3] transactions and both transfer accounts must use one currency", async () => {
     const u = await createVerifiedUser();
     const acc = await newAccount(u, { initialBalance: 0, currency: "INR" });
     const res = await H(u).post("/transactions", { type: "expense", amount: 100, account: acc._id, currency: "USD" });
     expect(res.status).toBe(400);
+    expect(res.data.code).toBe("TRANSACTION_CURRENCY_MISMATCH");
+    expect(await balanceOf(u, acc._id)).toBe(0);
+
+    const usd = await newAccount(u, { name: "USD wallet", currency: "USD" });
+    const eur = await newAccount(u, { name: "EUR wallet", currency: "EUR" });
+    const usdIncome = await H(u).post("/transactions", { type: "income", amount: 10, account: usd._id, currency: "USD" });
+    expect(usdIncome.status).toBe(201);
+    const editMismatch = await H(u).patch(`/transactions/${usdIncome.data._id}`, { currency: "EUR" });
+    expect(editMismatch.status).toBe(400);
+    expect(await balanceOf(u, usd._id)).toBe(10);
+    const transfer = await H(u).post("/transactions", { type: "transfer", amount: 5, account: usd._id, toAccount: eur._id, currency: "USD" });
+    expect(transfer.status).toBe(400);
+    expect(await balanceOf(u, usd._id)).toBe(10);
+    expect(await balanceOf(u, eur._id)).toBe(0);
+
+    const stranger = await createVerifiedUser();
+    const privateAccount = await newAccount(stranger, { name: "Private account", currency: "USD" });
+    const foreignRef = await H(u).post("/transactions", {
+      type: "expense", amount: 10, account: privateAccount._id, currency: "USD",
+    });
+    expect(foreignRef.status).toBe(400);
+    expect(foreignRef.data.code).toBe("ACCOUNT_NOT_FOUND");
   });
 });
 
@@ -234,6 +256,30 @@ describe("Recurring — schedule & loan cross-verification", () => {
     expect(second).toBe(0); // nextRun already advanced past now
   });
 
+  it("[fixed B15] concurrent run-due and per-rule requests post one occurrence", async () => {
+    const u = await createVerifiedUser();
+    const acc = await newAccount(u, { initialBalance: 1000 });
+    const rule = (await H(u).post("/recurring", {
+      type: "expense",
+      amount: 100,
+      account: acc._id,
+      frequency: "monthly",
+      interval: 1,
+      startDate: daysAgo(5),
+    })).data;
+
+    const [batch, single] = await Promise.all([
+      H(u).post("/recurring/run", {}),
+      H(u).post(`/recurring/${rule._id}/run`, {}),
+    ]);
+
+    expect(batch.status).toBe(200);
+    expect(single.status).toBe(200);
+    expect(batch.data.created + single.data.created).toBe(1);
+    expect(await balanceOf(u, acc._id)).toBe(900);
+    expect((await H(u).get(`/recurring/${rule._id}/transactions`)).data).toHaveLength(1);
+  });
+
   // BUG B18 — recurringSchema has no transfer refine, so a recurring transfer can be
   // same-account (money vanishes into transferOut with no transferIn each run).
   it("[fixed B18] a recurring same-account transfer should be rejected", async () => {
@@ -264,7 +310,7 @@ describe("Recurring — schedule & loan cross-verification", () => {
 
   // BUG B14 — the `loan` link on a recurring rule is never checked for ownership,
   // and listRecurring populates the loan name → cross-user disclosure (IDOR).
-  it.fails("[BUG B14] a recurring rule may not link to another user's loan", async () => {
+  it("[fixed B14] a recurring rule may not link to another user's loan", async () => {
     const victim = await createVerifiedUser();
     const victimLoan = await newLoan(victim, { name: "Victim Secret Loan" });
     const attacker = await createVerifiedUser();
@@ -282,7 +328,7 @@ describe("Recurring — schedule & loan cross-verification", () => {
   // BUG B11 — a recurring EMI keeps posting after its loan is fully paid off (the
   // rule is only deactivated by endDate, never by loan closure). Extra EMIs debit
   // the account with zero loan effect.
-  it.fails("[BUG B11] a recurring EMI stops charging the account once the loan is paid off", async () => {
+  it("[fixed B11] a recurring EMI stops charging the account once the loan is paid off", async () => {
     const u = await createVerifiedUser();
     const acc = await newAccount(u, { initialBalance: 100_000 });
     const loan = await newLoan(u, { outstanding: 5000, roi: 0, emi: 5000 });
@@ -300,12 +346,15 @@ describe("Recurring — schedule & loan cross-verification", () => {
     await H(u).post(`/recurring/${rule._id}/run`);
     // Only the ₹5000 that actually paid the loan should have left the account.
     expect(await balanceOf(u, acc._id)).toBe(95_000);
+    const after = (await H(u).get("/recurring")).data.find((r: any) => r._id === rule._id);
+    expect(after.active).toBe(false);
+    expect((await H(u).get(`/recurring/${rule._id}/transactions`)).data).toHaveLength(1);
   });
 
   // BUG B13 — the final EMI posts the full fixed amount even though only the payoff
   // (principal+interest) applies to the loan; the excess over-debits the account and
   // isn't stored on the txn, so it can't be reversed.
-  it.fails("[BUG B13] the final EMI debits only the payoff amount, not the full fixed EMI", async () => {
+  it("[fixed B13] the final EMI debits only the payoff amount, not the full fixed EMI", async () => {
     const u = await createVerifiedUser();
     const acc = await newAccount(u, { initialBalance: 100_000 });
     const loan = await newLoan(u, { outstanding: 5000, roi: 0, emi: 10_000 });
@@ -327,7 +376,7 @@ describe("Recurring — schedule & loan cross-verification", () => {
 
   // BUG B12 — addMonths uses setMonth, so a monthly rule anchored on the 31st skips
   // February entirely (Jan 31 → Mar 3) and permanently shifts the day.
-  it.fails("[BUG B12] a monthly rule anchored on the 31st keeps its 2nd occurrence in February", async () => {
+  it("[fixed B12] a monthly rule anchored on the 31st keeps its 2nd occurrence in February", async () => {
     const u = await createVerifiedUser();
     const acc = await newAccount(u);
     const rule = (
@@ -343,6 +392,7 @@ describe("Recurring — schedule & loan cross-verification", () => {
     // upcoming[0] = Jan 31; upcoming[1] should be in Feb, not skip to March.
     const second = new Date(rule.upcoming[1]);
     expect(second.getTime()).toBeLessThan(Date.UTC(2030, 2, 1)); // before 1 March
+    expect(new Date(rule.upcoming[2]).getUTCDate()).toBe(31); // returns to month end in March
   });
 
   // BUG B16 — deleteLoan does not cascade: transactions keep a dangling loan ref and
@@ -380,7 +430,7 @@ describe("Budgets — scope & aggregation", () => {
 
   // BUG B22 — budget.category is only shape-validated; a budget can reference another
   // user's category and listBudgets populates it (info leak) with meaningless spend.
-  it.fails("[BUG B22] a budget may not reference another user's category", async () => {
+  it("[fixed B22] a budget may not reference another user's category", async () => {
     const victim = await createVerifiedUser();
     const victimCat = await newCategory(victim, "Victim Category");
     const attacker = await createVerifiedUser();
@@ -443,11 +493,9 @@ describe("Reports — date-range boundaries", () => {
 describe("Known gaps — documented, pending decision", () => {
   it.skip("[GAP B5] net worth must convert (not raw-sum) balances across currencies", () => {});
   it.skip("[GAP B6] import must be atomic — a mid-file error leaves no orphan accounts/categories", () => {});
-  it.skip("[GAP B7] import must parse ';'-delimited comma-decimal amounts ('1.234,56')", () => {});
   it.skip("[GAP B8] changing baseCurrency must convert stored amounts, not just relabel", () => {});
   it.skip("[GAP B9] re-importing the same file must not silently double every transaction", () => {});
   it.skip("[GAP B10] net worth should account for outstanding credits (IOUs)", () => {});
-  it.skip("[GAP B15] concurrent 'run due' + cron must post each occurrence exactly once", () => {});
   // [GAP B21] retired: firstDayOfWeek and monthStartDay were removed. Both were
   // stored and validated but read nowhere — the week-start dropdown saved happily
   // and changed nothing, because the Calendar and every resolvePeriod caller are

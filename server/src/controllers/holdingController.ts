@@ -80,7 +80,7 @@ async function applyInstalment(uid: string, holdingId: unknown, raw: unknown, te
 
 export async function createHolding(req: Request, res: Response) {
   const uid = userId(req);
-  const { instalment, ...body } = (req.body ?? {}) as Record<string, unknown>;
+  const { instalment, trackAsGoal, ...body } = (req.body ?? {}) as Record<string, unknown>;
   const data = holdingSchema.parse(body);
   assertTermForRD(data.subtype, data.termCount, instalment);
   const holding = await Holding.create({ ...data, user: uid });
@@ -90,7 +90,7 @@ export async function createHolding(req: Request, res: Response) {
   const goal = await syncDepositGoal(
     uid,
     holding._id,
-    holding.subtype === "recurring_deposit" && Boolean(schedule) && Boolean(holding.termCount)
+    trackAsGoal === true && holding.subtype === "recurring_deposit" && Boolean(schedule) && Boolean(holding.termCount)
   );
   res
     .status(201)
@@ -99,7 +99,7 @@ export async function createHolding(req: Request, res: Response) {
 
 export async function updateHolding(req: Request, res: Response) {
   const uid = userId(req);
-  const { instalment, ...body } = (req.body ?? {}) as Record<string, unknown>;
+  const { instalment, trackAsGoal, ...body } = (req.body ?? {}) as Record<string, unknown>;
   const data = holdingUpdateSchema.parse(body);
   const current = await Holding.findOne({ _id: req.params.id, user: uid });
   if (!current) throw new HttpError(404, "Holding not found");
@@ -123,8 +123,14 @@ export async function updateHolding(req: Request, res: Response) {
   // Saving an older RD repairs the missing link. A different type only removes
   // the goal that was created automatically for this former RD, never a goal
   // the user linked to the holding by hand.
-  if (holding.subtype === "recurring_deposit" && resolvedSchedule && holding.termCount) {
+  if (trackAsGoal === false) {
+    await syncDepositGoal(uid, holding._id, false);
+  } else if (trackAsGoal === true && holding.subtype === "recurring_deposit" && resolvedSchedule && holding.termCount) {
     await syncDepositGoal(uid, holding._id, true);
+  } else if (trackAsGoal === undefined && holding.subtype === "recurring_deposit" && resolvedSchedule && holding.termCount) {
+    // Preserve existing managed goal data when saving unrelated holding fields;
+    // create one only when a caller explicitly opts in.
+    if (managedGoal) await syncDepositGoal(uid, holding._id, true);
   } else if (managedGoal) {
     await syncDepositGoal(uid, holding._id, false);
   }

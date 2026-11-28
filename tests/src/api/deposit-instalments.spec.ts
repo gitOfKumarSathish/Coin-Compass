@@ -139,7 +139,10 @@ describe("deposit instalments — what the run actually posts", () => {
       await u.session.http.post("/holdings", {
         ...RD,
         termCount: 12,
-        instalment: { amount: 1000, account: account._id, startDate: isoDay(0) },
+        // Use a just-past instant on today's local date. A bare UTC date can
+        // already be yesterday in Asia/Kolkata near midnight and correctly
+        // re-anchor this schedule to the next month.
+        instalment: { amount: 1000, account: account._id, startDate: new Date(Date.now() - 1000).toISOString() },
       })
     ).data;
 

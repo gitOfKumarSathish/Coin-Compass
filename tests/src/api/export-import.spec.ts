@@ -51,6 +51,39 @@ describe("Import — CSV", () => {
     expect(res.data.failed.length).toBe(1);
   });
 
+  it("does not create accounts resolved only by a rejected row", async () => {
+    const u = await createVerifiedUser();
+    const csv = [
+      "Date,Type,Amount,Account,To Account,Category",
+      "2026-01-15,transfer,100,Staged Wallet,staged wallet,",
+    ].join("\n");
+    const res = await u.session.http.post("/import", csv, csvHeaders);
+    expect(res.status).toBe(200);
+    expect(res.data.imported).toBe(0);
+    expect(res.data.failed).toHaveLength(1);
+    expect((await u.session.http.get("/accounts")).data.some((a: any) => /staged wallet/i.test(a.name))).toBe(false);
+    expect((await u.session.http.get("/categories")).data.some((c: any) => c.name === "Food")).toBe(false);
+  });
+
+  it("parses semicolon CSV decimal commas and rejects negative amounts instead of flipping them", async () => {
+    const u = await createVerifiedUser();
+    const csv = [
+      "Date;Type;Amount;Account;Category;Note",
+      "2026-01-15;expense;1.234,56;Wallet;Food;European decimal",
+      "2026-01-16;income;-50;Wallet;Salary;Negative must not become positive",
+    ].join("\n");
+    const res = await u.session.http.post("/import", csv, csvHeaders);
+    expect(res.status).toBe(200);
+    expect(res.data.imported).toBe(1);
+    expect(res.data.failed).toHaveLength(1);
+    const txns = (await u.session.http.get("/transactions")).data.items;
+    expect(txns).toHaveLength(1);
+    expect(txns[0].amount).toBe(1234.56);
+    expect(txns[0].type).toBe("expense");
+    const account = (await u.session.http.get("/accounts")).data.find((a: any) => a.name === "Wallet");
+    expect(account.balance).toBe(-1234.56);
+  });
+
   it("rejects a file missing required columns (400)", async () => {
     const u = await createVerifiedUser();
     const res = await u.session.http.post("/import", "Date,Amount\n2026-01-15,100", csvHeaders);

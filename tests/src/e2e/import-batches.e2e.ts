@@ -27,7 +27,7 @@ test("review an upload, undo its whole batch, and restore it", async ({ page }) 
 
   const review = page.getByRole("dialog");
   await expect(review.getByRole("heading", { name: "Review and categorize" })).toBeVisible();
-  await expect(review.getByText("playwright import sample one", { exact: true })).toBeVisible();
+  await expect(review.getByText(/Playwright import sample one/i).first()).toBeVisible();
   await expect(review.getByText("2", { exact: true }).first()).toBeVisible();
   await review.getByRole("button", { name: "Import 2 transactions" }).click();
 
@@ -104,7 +104,7 @@ test("remembers a category selected during import review for the next matching u
 
   const first = await upload("hdfc-coffee-first.csv", "04/11/26");
   const merchantGroup = first.getByTestId("import-group-local-coffee-shop");
-  await merchantGroup.getByRole("combobox").click();
+  await merchantGroup.getByRole("combobox").last().click();
   await page.getByRole("option", { name: "Food & Dining" }).click();
   await first.getByRole("button", { name: "Import 1 transaction" }).click();
   const completed = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "Import complete" }) });

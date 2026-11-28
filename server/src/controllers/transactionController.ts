@@ -1,6 +1,7 @@
 import type { Request, Response } from "express";
 import { Types } from "mongoose";
 import { Transaction } from "../models/Transaction";
+import { Account } from "../models/Account";
 import { transactionSchema, transactionUpdateSchema } from "../validators/schemas";
 import { balancesAsOf } from "../services/balanceService";
 import { applyLoanPayment, reverseLoanPayment } from "../services/loanService";
@@ -308,11 +309,37 @@ export async function getTransaction(req: Request, res: Response) {
   res.json(txn);
 }
 
+/** Transactions are stored in the account's currency; reject mismatches instead
+ * of silently adding unlike units into a single balance. Transfers must also
+ * connect accounts denominated in the same currency. */
+async function assertTransactionCurrencies(
+  uid: string,
+  type: string,
+  amountCurrency: string,
+  accountId: unknown,
+  toAccountId?: unknown
+): Promise<void> {
+  const ids = [accountId, ...(type === "transfer" && toAccountId ? [toAccountId] : [])].filter(Boolean);
+  const accounts = await Account.find({ _id: { $in: ids }, user: uid }).select("_id currency").lean();
+  if (accounts.length !== new Set(ids.map(String)).size) {
+    throw new HttpError(400, "Account not found", "ACCOUNT_NOT_FOUND");
+  }
+  const byId = new Map(accounts.map((a) => [String(a._id), String(a.currency ?? "INR").toUpperCase()]));
+  const requested = String(amountCurrency || "INR").toUpperCase();
+  for (const id of ids) {
+    const accountCurrency = byId.get(String(id));
+    if (accountCurrency && accountCurrency !== requested) {
+      throw new HttpError(400, "Transaction currency must match its account", "TRANSACTION_CURRENCY_MISMATCH");
+    }
+  }
+}
+
 export async function createTransaction(req: Request, res: Response) {
   const uid = userId(req);
   const data = transactionSchema.parse(req.body);
   if (data.type !== "transfer") data.toAccount = null;
   if (data.type === "transfer") data.category = null;
+  await assertTransactionCurrencies(uid, data.type, data.currency, data.account, data.toAccount);
   await assertGoalTakesContributions(data.goal, uid);
   const txn = await Transaction.create({ ...data, user: uid });
   let touched = false;
@@ -367,6 +394,7 @@ export async function updateTransaction(req: Request, res: Response) {
       throw new HttpError(400, "Source and destination accounts must differ");
     }
   }
+  await assertTransactionCurrencies(uid, txn.type, txn.currency, txn.account, txn.toAccount);
 
   // Reconcile: undo the previous payment (principal + interest), then apply the new
   // one fresh (recomputing on the restored balance). Handles amount changes,

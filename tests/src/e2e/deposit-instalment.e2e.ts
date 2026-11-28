@@ -27,9 +27,10 @@ test("an RD is set up on the deposit itself, in one form", async ({ page }) => {
   await form.locator("#hold-value").fill("0");
 
   // The instalment lives here — not on a second screen.
-  const instalment = form.getByRole("switch", { name: /Automatic instalment/i });
+  // Recurring deposits require their instalment schedule, so the fields are
+  // present without an enable/disable switch.
+  const instalment = form.getByRole("textbox", { name: "Instalment", exact: true });
   await expect(instalment).toBeVisible();
-  await instalment.click();
 
   await form.locator("#inst-amount").fill("1000");
   await form.locator("#inst-account").click();
@@ -48,7 +49,7 @@ test("an RD is set up on the deposit itself, in one form", async ({ page }) => {
   await expect(form.getByText(/12 instalments of it, ₹12,000 in all, ending/)).toBeVisible();
 
   await form.getByRole("button", { name: /^(Add|Save)/ }).click();
-  await expect(form).toBeHidden();
+  await expect(page.getByText("Car Insurance RD").first()).toBeVisible({ timeout: 15_000 });
 
   // The card says the deposit is being fed, so the automation isn't invisible.
   await expect(page.getByText("Car Insurance RD")).toBeVisible({ timeout: 15_000 });
@@ -75,8 +76,12 @@ test("the recurring form stops asking for what a deposit rule discards", async (
   await holdingForm.getByRole("combobox").nth(1).click();
   await page.getByRole("option", { name: /Recurring deposit/i }).click();
   await holdingForm.locator("#hold-value").fill("0");
+  await holdingForm.locator("#inst-amount").fill("1000");
+  await holdingForm.locator("#inst-account").click();
+  await page.getByRole("option", { name: "Savings", exact: true }).click();
+  await holdingForm.locator("#inst-term").fill("12");
   await holdingForm.getByRole("button", { name: /^(Add|Save)/ }).click();
-  await expect(holdingForm).toBeHidden();
+  await expect(page.getByText("Post Office RD").first()).toBeVisible({ timeout: 15_000 });
 
   await page.goto("/recurring");
   await page.getByRole("button", { name: /New recurring|Add recurring|New rule/i }).first().click();
@@ -105,7 +110,8 @@ test("the recurring form stops asking for what a deposit rule discards", async (
   // And the rule saves without one, which is what used to block people.
   await form.locator("#rec-amt").fill("1000");
   await form.getByRole("button", { name: /^(Create|Save|Add)/ }).click();
-  await expect(form).toBeHidden();
+  await expect(form.getByRole("heading", { name: "New recurring transaction" })).toBeHidden();
+  await page.goto("/recurring");
   await expect(page.getByText("Post Office RD").first()).toBeVisible({ timeout: 15_000 });
 });
 
@@ -124,7 +130,7 @@ test("an RD already running as a plain recurring expense can be claimed", async 
     start.setMonth(start.getMonth() - 2);
     const end = new Date(start);
     end.setMonth(end.getMonth() + 11);
-    await fetch("/api/recurring", {
+    const response = await fetch("/api/recurring", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -140,6 +146,7 @@ test("an RD already running as a plain recurring expense can be claimed", async 
         endDate: end.toISOString(),
       }),
     });
+    if (!response.ok) throw new Error(`Recurring fixture failed: ${response.status} ${await response.text()}`);
   });
 
   await page.getByRole("tab", { name: "Assets" }).click();
@@ -147,11 +154,11 @@ test("an RD already running as a plain recurring expense can be claimed", async 
   const form = page.getByRole("dialog");
   await form.locator("#hold-name").fill("Insurance RD");
   await form.getByRole("combobox").nth(1).click();
-  await page.getByRole("option", { name: /Recurring deposit/i }).click();
+  await page.getByRole("option", { name: /Emergency fund/i }).click();
   await form.locator("#hold-value").fill("0");
-  // No schedule here: the point is that one already exists.
+  // This savings holding has no schedule yet; the old expense rule supplies it.
   await form.getByRole("button", { name: /^(Add|Save)/ }).click();
-  await expect(form).toBeHidden();
+  await expect(page.getByText("Insurance RD").first()).toBeVisible({ timeout: 15_000 });
 
   const row = page.locator("div.p-4").filter({ hasText: "Insurance RD" }).last();
   await row.getByRole("button", { name: /Asset actions/i }).click();
@@ -162,6 +169,9 @@ test("an RD already running as a plain recurring expense can be claimed", async 
   await dialog.getByRole("button", { name: /Insurance/ }).click();
   await expect(dialog.getByText(/keeps its schedule and its history/)).toBeVisible();
   await dialog.getByRole("button", { name: "Link rule" }).click();
+  const pastPayments = page.getByRole("dialog", { name: "Import past payments" });
+  await expect(pastPayments).toBeVisible();
+  await pastPayments.getByRole("button", { name: "Cancel" }).click();
 
   // The term is read off the rule's own end date — twelve monthly payments —
   // rather than asked for a second time.
@@ -257,16 +267,17 @@ test("a recurring deposit can be the goal it already is", async ({ page }) => {
   await form.getByRole("combobox").nth(1).click();
   await page.getByRole("option", { name: /Recurring deposit/i }).click();
   await form.locator("#hold-value").fill("0");
-  await form.getByRole("switch").first().click();
+  await expect(form.getByRole("textbox", { name: "Instalment", exact: true })).toBeVisible();
   await form.locator("#inst-amount").fill("1000");
   await form.locator("#inst-account").click();
   await page.getByRole("option", { name: "Savings", exact: true }).click();
   await form.getByRole("button", { name: "12", exact: true }).click();
 
   // The offer states the goal it would make, from the deposit's own figures.
-  await expect(form.getByText(/A goal of ₹12,000 by/)).toBeVisible();
+  await expect(form.getByText(/Target ₹12,000 by/)).toBeVisible();
+  await form.getByRole("switch", { name: "Also track this as a goal" }).click();
   await form.getByRole("button", { name: /^(Add|Save)/ }).click();
-  await expect(form).toBeHidden();
+  await expect(page.getByText("Asset added")).toBeVisible();
 
   await page.goto("/goals");
   const card = page.locator("div.p-4, div.p-5").filter({ hasText: "Car Insurance RD" }).last();
@@ -291,19 +302,26 @@ test("a goal somebody already had can be pointed at a deposit", async ({ page })
   // The deposit they've since started keeping properly, with ₹3,000 in it.
   await page.evaluate(async () => {
     const accounts = await (await fetch("/api/accounts", { credentials: "include" })).json();
-    await fetch("/api/holdings", {
+    const holdingResponse = await fetch("/api/holdings", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "Car Insurance RD",
+        name: "Car Insurance Savings",
         class: "saving",
-        subtype: "recurring_deposit",
+        subtype: "emergency_fund",
         value: 3000,
-        termCount: 12,
-        instalment: { amount: 1000, account: accounts[0]._id, startDate: new Date().toISOString() },
+        instalment: {
+          amount: 1000,
+          account: accounts[0]._id,
+          frequency: "monthly",
+          interval: 1,
+          startDate: new Date().toISOString(),
+        },
       }),
     });
+    const holding = await holdingResponse.json();
+    if (!holdingResponse.ok) throw new Error(`Holding fixture failed: ${holdingResponse.status} ${await holdingResponse.text()}`);
   });
   await page.reload();
 
@@ -312,17 +330,17 @@ test("a goal somebody already had can be pointed at a deposit", async ({ page })
   await page.getByRole("menuitem", { name: /Edit/i }).click();
   const form = page.getByRole("dialog");
   await form.locator("#goal-holding").click();
-  await page.getByRole("option", { name: /Car Insurance RD/ }).click();
+  await page.getByRole("option", { name: /Car Insurance Savings/ }).click();
 
   // Linking is not a takeover: the manual "saved so far" goes away because the
   // deposit supplies it, but their name and target stay theirs.
   await expect(form.locator("#goal-saved")).toHaveCount(0);
   await expect(form.getByText(/Progress is this deposit's balance/)).toBeVisible();
   await form.getByRole("button", { name: /^(Save|Create)/ }).click();
-  await expect(form).toBeHidden();
+  await expect(form.getByRole("heading")).toBeHidden();
 
   const card = page.locator("div.p-4, div.p-5").filter({ hasText: "Emergency Fund" }).last();
-  await expect(card.getByText("Tracks Car Insurance RD")).toBeVisible({ timeout: 15_000 });
+  await expect(card.getByText("Tracks Car Insurance Savings")).toBeVisible({ timeout: 15_000 });
   // Progress is the deposit's ₹3,000, not the ₹35,000 the goal used to carry.
   await expect(card.getByText("₹3,000", { exact: true })).toBeVisible();
   await expect(card.getByText("of ₹1,00,000")).toBeVisible();

@@ -99,6 +99,54 @@ describe("Transactions — balance side-effects", () => {
   });
 });
 
+describe("Transactions — cross-surface financial reconciliation", () => {
+  it("keeps accounts, ledger snapshots, transaction summaries, reports, and trash in sync through edit/delete/restore", async () => {
+    const u = await createVerifiedUser();
+    const source = await newAccount(u, { name: "Audit source", initialBalance: 1000 });
+    const destination = await newAccount(u, { name: "Audit destination", initialBalance: 200 });
+    const category = await expenseCategoryId(u);
+    const ALL = "from=2000-01-01&to=2999-01-01";
+
+    const expense = (await u.session.http.post("/transactions", {
+      type: "expense", amount: 100, account: source._id, category, date: "2026-06-10T12:00:00.000Z",
+    })).data;
+    expect((await u.session.http.get(`/accounts/${source._id}`)).data.balance).toBe(900);
+    expect((await u.session.http.get(`/transactions/summary?${ALL}`)).data).toMatchObject({ expense: 100, income: 0, net: -100, count: 1 });
+    expect((await u.session.http.get(`/reports/summary?${ALL}`)).data).toMatchObject({ expense: 100, income: 0, net: -100 });
+
+    // Editing a spend into a transfer removes it from expense reports and applies
+    // both ledger legs exactly once.
+    const edited = await u.session.http.patch(`/transactions/${expense._id}`, {
+      type: "transfer", amount: 40, toAccount: destination._id,
+    });
+    expect(edited.status).toBe(200);
+    expect((await u.session.http.get(`/accounts/${source._id}`)).data.balance).toBe(960);
+    expect((await u.session.http.get(`/accounts/${destination._id}`)).data.balance).toBe(240);
+    const snapshot = (await u.session.http.get("/transactions/balance")).data;
+    expect(snapshot.byAccount[source._id]).toBe(960);
+    expect(snapshot.byAccount[destination._id]).toBe(240);
+    expect(snapshot.balance).toBe(1200);
+    expect((await u.session.http.get(`/transactions/summary?${ALL}`)).data).toMatchObject({ expense: 0, income: 0, net: 0, count: 1 });
+    expect((await u.session.http.get(`/reports/summary?${ALL}`)).data).toMatchObject({ expense: 0, income: 0, net: 0 });
+
+    const deleted = await u.session.http.delete(`/transactions/${expense._id}`);
+    expect(deleted.data.recoverable).toBe(true);
+    expect((await u.session.http.get(`/accounts/${source._id}`)).data.balance).toBe(1000);
+    expect((await u.session.http.get(`/accounts/${destination._id}`)).data.balance).toBe(200);
+    expect((await u.session.http.get("/transactions/balance")).data.balance).toBe(1200);
+    expect((await u.session.http.get(`/transactions/summary?${ALL}`)).data.count).toBe(0);
+    expect((await u.session.http.get(`/reports/summary?${ALL}`)).data).toMatchObject({ expense: 0, income: 0, net: 0 });
+    expect((await u.session.http.get("/transactions/deleted")).data.some((x: any) => x._id === expense._id)).toBe(true);
+
+    await u.session.http.post(`/transactions/${expense._id}/restore`);
+    expect((await u.session.http.get(`/accounts/${source._id}`)).data.balance).toBe(960);
+    expect((await u.session.http.get(`/accounts/${destination._id}`)).data.balance).toBe(240);
+    expect((await u.session.http.get("/transactions/balance")).data.balance).toBe(1200);
+    expect((await u.session.http.get(`/transactions/summary?${ALL}`)).data.count).toBe(1);
+    expect((await u.session.http.get(`/reports/summary?${ALL}`)).data).toMatchObject({ expense: 0, income: 0, net: 0 });
+  });
+});
+
 describe("Transactions — filtering & search", () => {
   it("filters by type and by account", async () => {
     const u = await createVerifiedUser();

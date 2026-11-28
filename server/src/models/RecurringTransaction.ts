@@ -39,6 +39,10 @@ const recurringSchema = new Schema(
     endDate: { type: Date, default: null },
     lastRun: { type: Date, default: null },
     active: { type: Boolean, default: true },
+    // Atomic lease so a cron worker and a manual "Run due" request cannot both
+    // post the same due occurrence. Expired leases can be reclaimed after a crash.
+    processingToken: { type: String, default: null },
+    processingUntil: { type: Date, default: null },
   },
   { timestamps: true }
 );
