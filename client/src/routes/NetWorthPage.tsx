@@ -49,6 +49,7 @@ import { NetWorthTrend } from "@/features/networth/NetWorthTrend";
 import { useHoldings, useDeleteHolding } from "@/hooks/useHoldings";
 import { useLoans } from "@/hooks/useLoans";
 import { useAccounts } from "@/hooks/useAccounts";
+import { useSettings } from "@/hooks/useSettings";
 import { useNetWorthHistory } from "@/hooks/useNetWorth";
 import { usePortfolio } from "@/hooks/useStocks";
 import { useFundPortfolio } from "@/hooks/useFunds";
@@ -68,12 +69,12 @@ import type { Account, CategoryDatum, Holding, HoldingClass, Loan, Portfolio } f
 import { toast } from "sonner";
 
 /** Group a class's holdings into donut data by subtype. */
-function holdingsToData(list: Holding[]): CategoryDatum[] {
-  const total = list.reduce((s, h) => s + h.value, 0);
+function holdingsToData(list: Holding[], toBase: (value: number, currency: string) => number): CategoryDatum[] {
+  const total = list.reduce((s, h) => s + toBase(h.value, h.currency ?? "INR"), 0);
   const bySub = new Map<string, { value: number; count: number }>();
   for (const h of list) {
     const cur = bySub.get(h.subtype) ?? { value: 0, count: 0 };
-    cur.value += h.value;
+    cur.value += toBase(h.value, h.currency ?? "INR");
     cur.count += 1;
     bySub.set(h.subtype, cur);
   }
@@ -109,6 +110,7 @@ export default function NetWorthPage() {
   const { data: holdings, isLoading: holdingsLoading } = useHoldings();
   const { data: loans } = useLoans();
   const { data: accounts } = useAccounts();
+  const { data: settings } = useSettings();
   const { data: portfolio } = usePortfolio();
   const history = useNetWorthHistory();
 
@@ -133,18 +135,28 @@ export default function NetWorthPage() {
   const { data: fundPortfolio } = useFundPortfolio();
   const fundsTotal = fundPortfolio?.marketValue ?? 0;
 
+  const toBase = useMemo(() => {
+    const rates = new Map((settings?.currencies ?? []).map((currency) => [currency.code, currency.rateToBase]));
+    const base = settings?.baseCurrency ?? "INR";
+    return (amount: number, code: string) => {
+      const sourceRate = rates.get(code);
+      const baseRate = rates.get(base);
+      if (!sourceRate || !baseRate) return amount;
+      return amount * sourceRate / baseRate;
+    };
+  }, [settings]);
+
   const totals = useMemo(() => {
-    const saving = (holdings ?? []).filter((h) => h.class === "saving").reduce((s, h) => s + h.value, 0);
+    const saving = (holdings ?? []).filter((h) => h.class === "saving").reduce((s, h) => s + toBase(h.value, h.currency ?? "INR"), 0);
     const investment =
-      (holdings ?? []).filter((h) => h.class === "investment").reduce((s, h) => s + h.value, 0) +
-      stocksTotal +
-      fundsTotal;
-    const accountsTotal = includedAccounts.reduce((s, a) => s + (a.balance ?? 0), 0);
+      (holdings ?? []).filter((h) => h.class === "investment").reduce((s, h) => s + toBase(h.value, h.currency ?? "INR"), 0) +
+      toBase(stocksTotal + fundsTotal, "INR");
+    const accountsTotal = includedAccounts.reduce((s, a) => s + toBase(a.balance ?? 0, a.currency ?? "INR"), 0);
     const holdingsTotal = saving + investment;
     const assets = accountsTotal + holdingsTotal;
-    const liabilities = activeLoans.reduce((s, l) => s + l.outstanding, 0);
+    const liabilities = activeLoans.reduce((s, l) => s + toBase(l.outstanding, l.currency ?? "INR"), 0);
     return { saving, investment, accountsTotal, holdingsTotal, assets, liabilities, netWorth: assets - liabilities };
-  }, [holdings, includedAccounts, activeLoans, stocksTotal, fundsTotal]);
+  }, [holdings, includedAccounts, activeLoans, stocksTotal, fundsTotal, toBase]);
 
   const expenditure = summary.data?.expense ?? 0;
 
@@ -159,7 +171,7 @@ export default function NetWorthPage() {
   }, [expenditure, totals.saving, totals.investment, t]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps -- re-derive translated slice labels on language switch
-  const savingData = useMemo(() => holdingsToData((holdings ?? []).filter((h) => h.class === "saving")), [holdings, i18n.language]);
+  const savingData = useMemo(() => holdingsToData((holdings ?? []).filter((h) => h.class === "saving"), toBase), [holdings, toBase, i18n.language]);
   const investmentData = useMemo(
     () => {
       const list = (holdings ?? []).filter((h) => h.class === "investment");
@@ -168,15 +180,16 @@ export default function NetWorthPage() {
       // defines a stocks slice — so equity gets its colour and icon for free.
       // Funds join the same way — SUBTYPE_META already has a mutual_funds slice,
       // so they get their colour and icon for free.
-      const withEquity = stocksTotal > 0 ? [...list, { subtype: "stocks", value: stocksTotal } as Holding] : list;
+      const withEquity = stocksTotal > 0 ? [...list, { subtype: "stocks", value: stocksTotal, currency: "INR" } as Holding] : list;
       return holdingsToData(
         fundsTotal > 0
-          ? [...withEquity, { subtype: "mutual_funds", value: fundsTotal } as Holding]
-          : withEquity
+          ? [...withEquity, { subtype: "mutual_funds", value: fundsTotal, currency: "INR" } as Holding]
+          : withEquity,
+        toBase
       );
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-derive translated slice labels on language switch
-    [holdings, stocksTotal, fundsTotal, i18n.language]
+    [holdings, stocksTotal, fundsTotal, toBase, i18n.language]
   );
 
   const negative = totals.netWorth < 0;
@@ -246,8 +259,8 @@ export default function NetWorthPage() {
               />
               {/* Stocks are already inside the holdings figure above; called out
                   separately because they're the one line that moves daily. */}
-              {stocksTotal > 0 && <MiniRow label={t("summary.stocks")} value={formatMoney(stocksTotal)} />}
-              {fundsTotal > 0 && <MiniRow label={t("summary.funds")} value={formatMoney(fundsTotal)} />}
+              {stocksTotal > 0 && <MiniRow label={t("summary.stocks")} value={formatMoney(toBase(stocksTotal, "INR"))} />}
+              {fundsTotal > 0 && <MiniRow label={t("summary.funds")} value={formatMoney(toBase(fundsTotal, "INR"))} />}
             </div>
           </CardContent>
         </Card>

@@ -16,6 +16,9 @@ const userSchema = new Schema(
     // TOTP secret, AES-256-GCM encrypted at rest (never stored plaintext). Null
     // until enrollment completes. See auth/twoFactorCrypto.ts.
     totpSecretEnc: { type: String, default: null },
+    // Highest TOTP time step accepted. Written atomically so simultaneous
+    // verification requests cannot reuse the same code.
+    totpLastUsedStep: { type: Number, default: -1 },
     // The freshly-generated secret while the user is mid-enrollment, before they
     // confirm a code. Promoted to totpSecretEnc on enable; cleared on cancel.
     twoFactorPendingSecretEnc: { type: String, default: null },

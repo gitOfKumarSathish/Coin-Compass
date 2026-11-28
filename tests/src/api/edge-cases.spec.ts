@@ -486,22 +486,24 @@ describe("Reports — date-range boundaries", () => {
 
 // =============================================================================
 // DOCUMENTED-BUT-NOT-YET-AUTOMATED findings (see tests/BUGS-FOUND.md)
-// These are real, verified defects that need a product decision or a heavier test
-// harness (CSV upload / multi-currency FX / concurrency). Kept as visible skips so
-// they aren't silently forgotten.
+// Crash atomicity on standalone Mongo remains deployment-specific.
 // =============================================================================
-describe("Known gaps — documented, pending decision", () => {
-  it.skip("[GAP B5] net worth must convert (not raw-sum) balances across currencies", () => {});
-  it.skip("[GAP B6] import must be atomic — a mid-file error leaves no orphan accounts/categories", () => {});
-  it.skip("[GAP B8] changing baseCurrency must convert stored amounts, not just relabel", () => {});
-  it.skip("[GAP B9] re-importing the same file must not silently double every transaction", () => {});
-  it.skip("[GAP B10] net worth should account for outstanding credits (IOUs)", () => {});
+describe("Known gaps — tracked", () => {
+  it("[fixed B5] net worth converts account balances using the user's base currency rates", async () => {
+    const u = await createVerifiedUser();
+    await H(u).put("/settings", { baseCurrency: "USD" });
+    await newAccount(u, { name: "INR funds", currency: "INR", initialBalance: 830 });
+    await newAccount(u, { name: "USD funds", currency: "USD", initialBalance: 10 });
+    const summary = (await H(u).get("/reports/summary?period=month")).data;
+    expect(summary.netWorth).toBeCloseTo(20, 6);
+  });
+  it.skip("[GAP B6] import must recover atomically from a process crash between Mongo writes", () => {});
+  // B10 resolved as product behavior: IOUs are surfaced in a separate dashboard
+  // card with explicit copy that they're excluded from core net worth.
   // [GAP B21] retired: firstDayOfWeek and monthStartDay were removed. Both were
   // stored and validated but read nowhere — the week-start dropdown saved happily
   // and changed nothing, because the Calendar and every resolvePeriod caller are
   // hardcoded to Monday. Re-open this if a pay-cycle ("month starts on payday")
   // is ever built; that work has to thread per-user settings through
   // resolvePeriod, at which point week-start anchoring comes along nearly free.
-  it.skip("[GAP B25] editing a reflected credit must not overwrite a user-set category", () => {});
-  it.skip("[GAP B26] a TOTP code must not be replayable within its 30s window", () => {});
 });

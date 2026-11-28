@@ -18,6 +18,27 @@ describe("Settings — read & update", () => {
     expect(res.status).toBe(200);
     expect(res.data).toMatchObject({ baseCurrency: "USD", theme: "dark" });
   });
+
+  it("normalizes manual exchange rates when the base currency changes", async () => {
+    const u = await createVerifiedUser();
+    const res = await u.session.http.put("/settings", { baseCurrency: "USD" });
+    expect(res.status).toBe(200);
+    const rates = Object.fromEntries(res.data.currencies.map((currency: any) => [currency.code, currency.rateToBase]));
+    expect(rates.USD).toBe(1);
+    expect(rates.INR).toBeCloseTo(1 / 83, 8);
+  });
+
+  it("accepts editable manual rates and keeps the selected base at one", async () => {
+    const u = await createVerifiedUser();
+    const settings = (await u.session.http.get("/settings")).data;
+    const currencies = settings.currencies.map((currency: any) => ({
+      ...currency,
+      rateToBase: currency.code === "USD" ? 80 : currency.code === "INR" ? 1 : currency.rateToBase,
+    }));
+    const res = await u.session.http.put("/settings", { currencies });
+    expect(res.status).toBe(200);
+    expect(res.data.currencies.find((currency: any) => currency.code === "USD").rateToBase).toBe(80);
+  });
 });
 
 describe("Settings — PIN lock", () => {

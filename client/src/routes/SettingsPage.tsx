@@ -117,6 +117,7 @@ const NUMBER_FORMATS = [
 
 export default function SettingsPage() {
   const { data: settings } = useSettings();
+  const [rateDraft, setRateDraft] = useState<Record<string, string>>({});
   const updateSettings = useUpdateSettings();
   const sendReport = useSendReportEmail();
 
@@ -206,6 +207,24 @@ export default function SettingsPage() {
   async function changeCurrency(code: string) {
     await updateSettings.mutateAsync({ baseCurrency: code });
     toast.success(ts("preferences.currencyUpdated"));
+  }
+
+  useEffect(() => {
+    if (settings) setRateDraft(Object.fromEntries(settings.currencies.map((currency) => [currency.code, String(currency.rateToBase)])));
+  }, [settings]);
+
+  async function saveExchangeRates() {
+    if (!settings) return;
+    const currencies = settings.currencies.map((currency) => ({
+      ...currency,
+      rateToBase: currency.code === settings.baseCurrency ? 1 : Number(rateDraft[currency.code]),
+    }));
+    if (currencies.some((currency) => !Number.isFinite(currency.rateToBase) || currency.rateToBase <= 0)) {
+      toast.error(ts("preferences.rateInvalid"));
+      return;
+    }
+    await updateSettings.mutateAsync({ currencies });
+    toast.success(ts("preferences.ratesSaved"));
   }
 
   async function changeLanguage(lang: string) {
@@ -599,6 +618,27 @@ export default function SettingsPage() {
                 <p className="text-xs text-muted-foreground">
                   {ts("preferences.currencyHelp")}
                 </p>
+                <p className="text-xs text-muted-foreground">{ts("preferences.exchangeRateHelp", { base: settings?.baseCurrency })}</p>
+                <div className="space-y-2 rounded-lg border p-3">
+                  {settings?.currencies.map((currency) => (
+                    <div key={currency.code} className="grid grid-cols-[1fr_8rem] items-center gap-3">
+                      <Label htmlFor={`fx-${currency.code}`} className="text-sm">{currency.code} ({currency.name})</Label>
+                      <Input
+                        id={`fx-${currency.code}`}
+                        type="number"
+                        min="0.000001"
+                        step="any"
+                        value={currency.code === settings.baseCurrency ? "1" : rateDraft[currency.code] ?? ""}
+                        disabled={currency.code === settings.baseCurrency}
+                        onChange={(event) => setRateDraft((draft) => ({ ...draft, [currency.code]: event.target.value }))}
+                        aria-label={ts("preferences.rateLabel", { currency: currency.code, base: settings.baseCurrency })}
+                      />
+                    </div>
+                  ))}
+                  <Button size="sm" onClick={saveExchangeRates} disabled={!settings || updateSettings.isPending}>
+                    {ts("preferences.saveRates")}
+                  </Button>
+                </div>
               </div>
 
               <div className="space-y-1.5">

@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import { Account } from "../models/Account";
 import { Transaction } from "../models/Transaction";
+import { convertToBase, getCurrencyRates } from "./currencyService";
 
 export interface AccountBalance {
   account: string;
@@ -141,14 +142,14 @@ export async function balancesAsOf(userId: string, asOf?: Date): Promise<LedgerS
 /** Total net worth across accounts that are flagged includeInTotal. */
 export async function computeNetWorth(userId: string): Promise<{ netWorth: number; byCurrency: Record<string, number> }> {
   const accounts = await Account.find({ user: new Types.ObjectId(userId), includeInTotal: true, archived: false }).lean();
-  const balances = await computeAllBalances(userId);
+  const [balances, currency] = await Promise.all([computeAllBalances(userId), getCurrencyRates(userId)]);
   const byCurrency: Record<string, number> = {};
   let netWorth = 0;
   for (const a of accounts) {
     const bal = balances.get(String(a._id))?.balance ?? 0;
-    netWorth += bal;
     const cur = a.currency ?? "INR";
     byCurrency[cur] = (byCurrency[cur] ?? 0) + bal;
+    netWorth += convertToBase(bal, cur, currency.baseCurrency, currency.rates);
   }
   return { netWorth, byCurrency };
 }

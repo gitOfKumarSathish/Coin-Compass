@@ -683,6 +683,7 @@ function CreditsSummaryCard({ owedToYou, youOwe }: { owedToYou: number; youOwe: 
           <p className="text-xs text-muted-foreground">{t("credits.youOwe")}</p>
           <p className="tnum text-lg font-bold text-expense">{formatMoney(youOwe)}</p>
         </Link>
+        <p className="col-span-2 text-xs text-muted-foreground">{t("credits.netWorthNote")}</p>
       </CardContent>
     </Card>
   );

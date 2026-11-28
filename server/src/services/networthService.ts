@@ -6,6 +6,7 @@ import { NetWorthSnapshot } from "../models/NetWorthSnapshot";
 import { computeAllBalances } from "./balanceService";
 import { stocksMarketValue } from "./stockService";
 import { fundsMarketValue } from "./fundService";
+import { convertToBase, getCurrencyRates } from "./currencyService";
 
 /** Today's date as YYYY-MM-DD in IST, so a snapshot lines up with the user's day. */
 function istDate(d = new Date()): string {
@@ -28,6 +29,7 @@ export interface NetWorthBreakdown {
   /** Already inside `investment`; carried separately for the tooltip only. */
   stocksTotal: number;
   fundsTotal: number;
+  currency: string;
 }
 
 /**
@@ -46,22 +48,23 @@ export interface NetWorthBreakdown {
  */
 export async function computeNetWorthBreakdown(userId: string): Promise<NetWorthBreakdown> {
   const user = new Types.ObjectId(userId);
-  const [accounts, holdings, loans, balances, stocksTotal, fundsTotal] = await Promise.all([
+  const [accounts, holdings, loans, balances, stocksTotal, fundsTotal, currency] = await Promise.all([
     Account.find({ user, includeInTotal: true, archived: false }).lean(),
     Holding.find({ user }).lean(),
     Loan.find({ user, status: "active" }).lean(),
     computeAllBalances(userId),
     stocksMarketValue(userId),
     fundsMarketValue(userId),
+    getCurrencyRates(userId),
   ]);
 
-  const accountsTotal = accounts.reduce((s, a) => s + (balances.get(String(a._id))?.balance ?? 0), 0);
-  const saving = holdings.filter((h) => h.class === "saving").reduce((s, h) => s + h.value, 0);
+  const accountsTotal = accounts.reduce((s, a) => s + convertToBase(balances.get(String(a._id))?.balance ?? 0, a.currency, currency.baseCurrency, currency.rates), 0);
+  const saving = holdings.filter((h) => h.class === "saving").reduce((s, h) => s + convertToBase(h.value, h.currency, currency.baseCurrency, currency.rates), 0);
   const investment =
-    holdings.filter((h) => h.class === "investment").reduce((s, h) => s + h.value, 0) + stocksTotal + fundsTotal;
+    holdings.filter((h) => h.class === "investment").reduce((s, h) => s + convertToBase(h.value, h.currency, currency.baseCurrency, currency.rates), 0) + convertToBase(stocksTotal + fundsTotal, "INR", currency.baseCurrency, currency.rates);
   const holdingsTotal = saving + investment;
   const assets = accountsTotal + holdingsTotal;
-  const liabilities = loans.reduce((s, l) => s + l.outstanding, 0);
+  const liabilities = loans.reduce((s, l) => s + convertToBase(l.outstanding, l.currency, currency.baseCurrency, currency.rates), 0);
 
   return {
     netWorth: assets - liabilities,
@@ -73,6 +76,7 @@ export async function computeNetWorthBreakdown(userId: string): Promise<NetWorth
     investment,
     stocksTotal,
     fundsTotal,
+    currency: currency.baseCurrency,
   };
 }
 

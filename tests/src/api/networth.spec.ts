@@ -43,6 +43,17 @@ describe("Net Worth — validation & ownership", () => {
 });
 
 describe("Net Worth — trend history", () => {
+  it("converts cross-currency accounts into the selected base in net worth and snapshots", async () => {
+    const u = await createVerifiedUser();
+    await u.session.http.put("/settings", { baseCurrency: "USD" });
+    await u.session.http.post("/accounts", { name: "INR account", type: "bank", currency: "INR", initialBalance: 830 });
+    await u.session.http.post("/accounts", { name: "USD account", type: "bank", currency: "USD", initialBalance: 10 });
+    const summary = (await u.session.http.get("/reports/summary?period=month")).data;
+    expect(summary.netWorth).toBeCloseTo(20, 6);
+    const history = (await u.session.http.get("/networth/history")).data;
+    expect(history.at(-1)).toMatchObject({ currency: "USD", accountsTotal: 20, netWorth: 20 });
+  });
+
   it("returns daily snapshots as an array", async () => {
     const u = await createVerifiedUser();
     const res = await u.session.http.get("/networth/history");

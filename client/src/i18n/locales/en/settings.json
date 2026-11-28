@@ -33,7 +33,12 @@
   "preferences": {
     "title": "Preferences",
     "currencyLabel": "Base currency",
-    "currencyHelp": "All amounts are shown in this currency. Multi-currency conversion isn’t enabled yet.",
+    "currencyHelp": "Used for new-entry defaults and display formatting. Existing entries keep their original currency and amount.",
+    "exchangeRateHelp": "Enter how many {{base}} equal one unit of each currency. These manual rates convert net worth; update them when rates change.",
+    "rateLabel": "{{currency}} rate in {{base}}",
+    "saveRates": "Save exchange rates",
+    "ratesSaved": "Exchange rates saved",
+    "rateInvalid": "Enter a positive rate for every currency.",
     "currencyUpdated": "Base currency updated",
     "themeLabel": "Theme",
     "themeHelp": "Applies instantly, on this device only.",

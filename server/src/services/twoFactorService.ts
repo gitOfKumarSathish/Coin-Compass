@@ -75,7 +75,8 @@ export async function enable(userId: string, code: string): Promise<{ backupCode
   if (user.twoFactorEnabled) throw new HttpError(409, "Two-factor authentication is already enabled");
   if (!user.twoFactorPendingSecretEnc) throw new HttpError(400, "Start setup before enabling");
 
-  if (!(await verifyTotp(user.twoFactorPendingSecretEnc, code))) {
+  const enrollmentStep = await verifyTotp(user.twoFactorPendingSecretEnc, code);
+  if (enrollmentStep == null || !(await consumeTotpStep(userId, enrollmentStep))) {
     throw new HttpError(400, "That code is incorrect or expired. Try again.");
   }
 
@@ -109,6 +110,7 @@ export async function disable(userId: string, currentPassword: string | undefine
   user.twoFactorEnabled = false;
   user.totpSecretEnc = null;
   user.twoFactorPendingSecretEnc = null;
+  user.totpLastUsedStep = -1;
   await user.save();
   await BackupCode.deleteMany({ user: userId });
   await TwoFactorEmailCode.deleteMany({ user: userId });
@@ -181,7 +183,7 @@ export async function verifyLoginCode(userId: string, method: TwoFactorMethod, c
   const user = await requireUser(userId);
   if (!user.twoFactorEnabled) throw new HttpError(400, "Two-factor authentication isn't enabled");
 
-  if (method === "totp") return verifyTotp(user.totpSecretEnc, code);
+  if (method === "totp") return verifyTotpAndConsume(userId, user.totpSecretEnc, code);
   if (method === "backup") return verifyBackupCode(userId, code);
   if (method === "email") {
     if (!user.twoFactorEmailFallback) return false;
@@ -193,23 +195,44 @@ export async function verifyLoginCode(userId: string, method: TwoFactorMethod, c
 /** True if `code` is valid for ANY active method — used to gate sensitive changes. */
 async function verifyActiveCode(userId: string, code: string): Promise<boolean> {
   const user = await requireUser(userId);
-  if (await verifyTotp(user.totpSecretEnc, code)) return true;
+  if (await verifyTotpAndConsume(userId, user.totpSecretEnc, code)) return true;
   if (await verifyBackupCode(userId, code)) return true;
   return false;
 }
 
-async function verifyTotp(secretEnc: string | null | undefined, code: string): Promise<boolean> {
-  if (!secretEnc) return false;
+async function verifyTotp(secretEnc: string | null | undefined, code: string): Promise<number | null> {
+  if (!secretEnc) return null;
   try {
     const result = await verifyOtp({
       secret: decryptSecret(secretEnc),
       token: code.trim(),
       epochTolerance: EPOCH_TOLERANCE_SECONDS,
     });
-    return result.valid;
+    return result.valid && "timeStep" in result ? result.timeStep : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function verifyTotpAndConsume(userId: string, secretEnc: string | null | undefined, code: string): Promise<boolean> {
+  const step = await verifyTotp(secretEnc, code);
+  if (step == null) return false;
+  return consumeTotpStep(userId, step);
+}
+
+/** Atomically accept only a TOTP step newer than every previously accepted one. */
+async function consumeTotpStep(userId: string, step: number): Promise<boolean> {
+  const result = await User.updateOne(
+    {
+      _id: userId,
+      $or: [
+        { totpLastUsedStep: { $lt: step } },
+        { totpLastUsedStep: { $exists: false } }, // pre-migration user documents
+      ],
+    },
+    { $set: { totpLastUsedStep: step } }
+  );
+  return result.modifiedCount === 1;
 }
 
 async function verifyBackupCode(userId: string, code: string): Promise<boolean> {

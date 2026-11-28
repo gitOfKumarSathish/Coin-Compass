@@ -65,6 +65,22 @@ describe("Import — CSV", () => {
     expect((await u.session.http.get("/categories")).data.some((c: any) => c.name === "Food")).toBe(false);
   });
 
+  it("refuses to import the same statement twice without duplicating ledger rows", async () => {
+    const u = await createVerifiedUser();
+    const csv = [
+      "Date,Type,Amount,Account,Category,Note",
+      "2026-01-15,expense,125,Wallet,Food,Statement transaction",
+    ].join("\n");
+    const first = await u.session.http.post("/import", csv, csvHeaders);
+    const repeated = await u.session.http.post("/import", csv, csvHeaders);
+    expect(first.status).toBe(200);
+    expect(repeated.status).toBe(409);
+    expect(repeated.data.code).toBe("IMPORT_ALREADY_IMPORTED");
+    expect((await u.session.http.get("/transactions")).data.total).toBe(1);
+    const account = (await u.session.http.get("/accounts")).data.find((a: any) => a.name === "Wallet");
+    expect(account.balance).toBe(-125);
+  });
+
   it("parses semicolon CSV decimal commas and rejects negative amounts instead of flipping them", async () => {
     const u = await createVerifiedUser();
     const csv = [

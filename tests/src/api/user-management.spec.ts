@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { newSession } from "../harness/http";
 import { createVerifiedUser, enableTotp, signup, uniqueEmail, DEFAULT_PASSWORD } from "../harness/users";
 import { emailOtp, expectNoMail, outboxIndex, resetToken, verificationToken, waitForMail } from "../harness/mail";
-import { totpCode } from "../harness/totp";
+import { nextTotpCode } from "../harness/totp";
 
 /**
  * User Management — full black-box coverage against the real running server.
@@ -238,7 +238,7 @@ describe("2FA — login challenge", () => {
     const s = newSession();
     await s.http.post("/auth/signin", { email, password });
 
-    const res = await s.http.post("/auth/2fa/verify", { method: "totp", code: await totpCode(secret) });
+    const res = await s.http.post("/auth/2fa/verify", { method: "totp", code: await nextTotpCode(secret) });
     expect(res.status).toBe(200);
     expect(res.data.user.email).toBe(email);
     expect((await s.http.get("/auth/me")).status).toBe(200);
@@ -249,6 +249,18 @@ describe("2FA — login challenge", () => {
     const s = newSession();
     await s.http.post("/auth/signin", { email, password });
     expect((await s.http.post("/auth/2fa/verify", { method: "totp", code: "000000" })).status).toBe(401);
+  });
+
+  it("rejects reusing the same TOTP time step for another login", async () => {
+    const { email, password, secret } = await make2faUser();
+    const code = await nextTotpCode(secret);
+    const first = newSession();
+    await first.http.post("/auth/signin", { email, password });
+    expect((await first.http.post("/auth/2fa/verify", { method: "totp", code })).status).toBe(200);
+
+    const replay = newSession();
+    await replay.http.post("/auth/signin", { email, password });
+    expect((await replay.http.post("/auth/2fa/verify", { method: "totp", code })).status).toBe(401);
   });
 
   it("a backup code logs in once and cannot be reused", async () => {
@@ -297,7 +309,7 @@ describe("2FA — settings & recovery", () => {
     const { secret, backupCodes } = await enableTotp(user.session);
     const oldCode = backupCodes[0];
 
-    const regen = await user.session.http.post("/auth/2fa/backup-codes", { code: await totpCode(secret) });
+    const regen = await user.session.http.post("/auth/2fa/backup-codes", { code: await nextTotpCode(secret) });
     expect(regen.status).toBe(200);
     expect(regen.data.backupCodes).toHaveLength(10);
     expect(regen.data.backupCodes).not.toContain(oldCode);

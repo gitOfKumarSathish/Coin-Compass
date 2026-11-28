@@ -28,7 +28,26 @@ export async function getSettingsHandler(req: Request, res: Response) {
 export async function updateSettingsHandler(req: Request, res: Response) {
   const data = settingsUpdateSchema.parse(req.body);
   const settings = await getSettings(userId(req));
-  Object.assign(settings, data);
+  if (data.currencies || data.baseCurrency) {
+    const targetBase = data.baseCurrency ?? settings.baseCurrency ?? "INR";
+    const sourceCurrencies = data.currencies ?? settings.currencies ?? [];
+    const targetRate = sourceCurrencies.find((currency) => currency.code === targetBase)?.rateToBase;
+    if (!targetRate || targetRate <= 0) throw new HttpError(400, "Base currency must have a positive exchange rate");
+    settings.currencies = sourceCurrencies.map((currency) => ({
+      ...currency,
+      rateToBase: currency.rateToBase / targetRate,
+    })) as typeof settings.currencies;
+    const base = settings.currencies.find((currency) => currency.code === targetBase);
+    if (base) base.rateToBase = 1;
+  }
+  const { currencies: _currencies, ...otherSettings } = data;
+  Object.assign(settings, otherSettings);
+  // Keep user-supplied/manual rates normalized after applying the base choice.
+  if (data.currencies || data.baseCurrency) {
+    const targetBase = data.baseCurrency ?? settings.baseCurrency ?? "INR";
+    const base = settings.currencies?.find((currency) => currency.code === targetBase);
+    if (base) base.rateToBase = 1;
+  }
   await settings.save();
   res.json(publicSettings(settings as never));
 }

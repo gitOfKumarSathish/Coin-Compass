@@ -245,6 +245,19 @@ test("the number format setting actually changes the numbers", async ({ page }) 
   await expect(page.getByText("₹1,25,000")).toHaveCount(0);
 });
 
+test("base currency change normalizes manual rates and lets the user edit them", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("combobox").filter({ has: page.getByText(/INR.*Indian Rupee/i) }).click();
+  await page.getByRole("option", { name: /USD.*US Dollar/i }).click();
+  const inrRate = page.getByRole("spinbutton", { name: "INR rate in USD" });
+  await expect(inrRate).toHaveValue(/0\.0120/);
+  await inrRate.fill("0.02");
+  await page.getByRole("button", { name: "Save exchange rates" }).click();
+  await expect(page.getByText("Exchange rates saved")).toBeVisible();
+  await expect(inrRate).toHaveValue("0.02");
+  await expect(page.getByRole("spinbutton", { name: "USD rate in USD" })).toHaveValue("1");
+});
+
 test("you can sign out from the page people look on", async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1440, height: 900 });

@@ -1,4 +1,5 @@
-import { Types } from "mongoose";
+import mongoose, { Types, type ClientSession } from "mongoose";
+import { createHash } from "node:crypto";
 import ExcelJS from "exceljs";
 import * as XLS from "xlsx";
 import pdfjs from "pdfjs-dist/legacy/build/pdf.js";
@@ -743,6 +744,18 @@ async function importRows(
     );
   }
 
+  // Hash the transaction-bearing columns while deliberately excluding category:
+  // review users may refine category suggestions without making a duplicate
+  // statement look like a new upload. The unique batch index closes races too.
+  const identityFields = ["date", "type", "amount", "currency", "account", "toAccount", "payee", "note", "tags", "withdrawal", "deposit", "sourceAccount", "bank"];
+  const identityRows = rows.slice(1).map((row) => identityFields.map((field) =>
+    field in col ? (row[col[field]] ?? "").trim() : ""
+  ));
+  const contentHash = createHash("sha256").update(JSON.stringify(identityRows)).digest("hex");
+  if (await ImportBatch.exists({ user, contentHash })) {
+    throw new HttpError(409, "This statement has already been imported", "IMPORT_ALREADY_IMPORTED");
+  }
+
   const [accounts, categories] = await Promise.all([
     Account.find({ user }).select("name").lean(),
     Category.find({ user }).select("name type").lean(),
@@ -879,23 +892,49 @@ async function importRows(
     const accountDocs = [...pendingAccounts.values()].filter((a) => usedAccounts.has(String(a._id)));
     const categoryDocs = [...pendingCategories.values()].filter((c) => usedCategories.has(String(c._id)));
     for (const doc of docs) doc.importBatch = batchId;
+    const batchData = {
+      _id: batchId,
+      user,
+      fileName: fileName.slice(0, 255),
+      contentHash,
+      total: rows.length - 1,
+      imported: docs.length,
+      failed: failed.length,
+      status: "processing" as const,
+    };
+    const writeBatch = async (session?: ClientSession) => {
+      if (accountDocs.length) {
+        if (session) await Account.insertMany(accountDocs, { session });
+        else await Account.insertMany(accountDocs);
+      }
+      if (categoryDocs.length) {
+        if (session) await Category.insertMany(categoryDocs, { session });
+        else await Category.insertMany(categoryDocs);
+      }
+      const [batch] = session
+        ? await ImportBatch.create([batchData], { session })
+        : await ImportBatch.create([batchData]);
+      if (session) await Transaction.insertMany(docs, { session });
+      else await Transaction.insertMany(docs);
+      batch.status = "complete";
+      if (session) await batch.save({ session });
+      else await batch.save();
+    };
+    const session = await mongoose.startSession();
     try {
-      if (accountDocs.length) await Account.insertMany(accountDocs);
-      if (categoryDocs.length) await Category.insertMany(categoryDocs);
       createdAccounts = accountDocs.map((a) => a.name);
       createdCategories = categoryDocs.map((c) => c.name);
-      const batch = await ImportBatch.create({
-        _id: batchId,
-        user,
-        fileName: fileName.slice(0, 255),
-        total: rows.length - 1,
-        imported: docs.length,
-        failed: failed.length,
-        status: "processing",
-      });
-      await Transaction.insertMany(docs);
-      batch.status = "complete";
-      await batch.save();
+      try {
+        await session.withTransaction(() => writeBatch(session));
+      } catch (error) {
+        // Local standalone Mongo (including the in-memory API harness) doesn't
+        // support multi-document transactions. Keep it usable with compensating
+        // cleanup; replica-set deployments get crash-atomic commits.
+        const failure = error as { code?: number; message?: string };
+        const unsupported = failure?.code === 20 || /Transaction numbers are only allowed|replica set member or mongos/i.test(failure?.message ?? "");
+        if (!unsupported) throw error;
+        await writeBatch();
+      }
       if (learnedToSave.size) {
         try {
           await ImportCategoryRule.bulkWrite([...learnedToSave.values()].map((rule) => ({
@@ -925,7 +964,13 @@ async function importRows(
       for (const result of cleanup) {
         if (result.status === "rejected") console.error("[import] compensating cleanup failed", result.reason);
       }
+      const duplicate = error as { code?: number; keyPattern?: Record<string, unknown> };
+      if (duplicate?.code === 11000 && duplicate.keyPattern?.contentHash) {
+        throw new HttpError(409, "This statement has already been imported", "IMPORT_ALREADY_IMPORTED");
+      }
       throw error;
+    } finally {
+      await session.endSession();
     }
   }
 

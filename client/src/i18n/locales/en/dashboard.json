@@ -53,7 +53,8 @@
   "credits": {
     "title": "Credits",
     "owedToYou": "Owed to you",
-    "youOwe": "You owe"
+    "youOwe": "You owe",
+    "netWorthNote": "Tracked separately; not included in net worth."
   },
   "spending": {
     "title": "Spending by category",
