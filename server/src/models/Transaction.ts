@@ -5,6 +5,9 @@ export const TRANSACTION_TYPES = ["income", "expense", "transfer"] as const;
 const transactionSchema = new Schema(
   {
     user: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    // Set only for transactions created by a file import. Lets the owner undo an
+    // upload as a group without matching by date, description, or amount.
+    importBatch: { type: Schema.Types.ObjectId, ref: "ImportBatch", default: null, index: true },
     type: { type: String, enum: TRANSACTION_TYPES, required: true },
     amount: { type: Number, required: true, min: 0 },
     account: { type: Schema.Types.ObjectId, ref: "Account", required: true },
@@ -92,6 +95,9 @@ const transactionSchema = new Schema(
     // Only side-effect-free transactions are soft-deleted; loan/credit-linked ones
     // are still removed permanently (their stored effects can't be cleanly restored).
     deletedAt: { type: Date, default: null },
+    // Marks rows moved to trash by undoing their import batch. Batch restore uses
+    // this marker so it cannot revive transactions deleted independently.
+    importBatchRevertedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

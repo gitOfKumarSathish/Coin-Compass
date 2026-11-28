@@ -469,6 +469,7 @@ export async function restoreTransaction(req: Request, res: Response) {
     .setOptions({ withDeleted: true });
   if (!txn) throw new HttpError(404, "Deleted transaction not found");
   txn.deletedAt = null;
+  txn.importBatchRevertedAt = null;
   await txn.save();
   const populated = await txn.populate(POPULATE);
   res.json(populated);

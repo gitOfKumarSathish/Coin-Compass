@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseCsv } from "./importService";
+import { normalizeMerchantKey, parseCsv } from "./importService";
 
 describe("importService.parseCsv", () => {
   it("parses a simple comma-separated table", () => {
@@ -50,5 +50,36 @@ describe("importService.parseCsv", () => {
   it("flushes a final row without a trailing newline", () => {
     const rows = parseCsv("a,b\n1,2");
     expect(rows[1]).toEqual(["1", "2"]);
+  });
+});
+
+describe("importService.normalizeMerchantKey", () => {
+  it("keeps the readable UPI merchant and drops handles, references, and channel tails", () => {
+    expect(normalizeMerchantKey("UPI-ZOMATO LTD-***********.RZP@HDFCBANK-HDFC0MERUPI-387245254-PAY VIA RAZORPAY", ""))
+      .toBe("ZOMATO LTD");
+  });
+
+  it("keeps person counterparties distinct for review", () => {
+    expect(normalizeMerchantKey("UPI-RAHUL KUMAR-******@OKSBI-SBIN0001-998877-PAYMENT FROM PHONE", ""))
+      .toBe("RAHUL KUMAR");
+  });
+
+  it("extracts the counterparty after IDFC UPI and reference segments", () => {
+    expect(normalizeMerchantKey("UPI/DR/630590424352/GDM HOSP/YESB/Q284406/Payment from PhonePe", ""))
+      .toBe("GDM HOSP");
+    expect(normalizeMerchantKey("UPI/CR/501480675960/SUBHA/KKBK/7339054/Payment from PhonePe", ""))
+      .toBe("SUBHA");
+  });
+
+  it("extracts IMPS and NEFT counterparties after the bank reference", () => {
+    expect(normalizeMerchantKey("IMPS-OPM/630618212279/BLOOMSKILL TECH/SBIN0012781/7834/", ""))
+      .toBe("BLOOMSKILL TECH");
+    expect(normalizeMerchantKey("NEFT/IDFB6315M7218829/BLOOMSKILL TECH/SBIN0012781", ""))
+      .toBe("BLOOMSKILL TECH");
+  });
+
+  it("groups cash withdrawals and known Capfloat mandates by payment type", () => {
+    expect(normalizeMerchantKey("ATW-416021XXXXXX0754-S1ACTN59-SALEM", "")).toBe("ATM CASH WITHDRAWAL");
+    expect(normalizeMerchantKey("ACH D- TP EMANDATE CAPFLOAT-12345678", "")).toBe("ACH D-TP EMANDATE CAPFLOAT");
   });
 });

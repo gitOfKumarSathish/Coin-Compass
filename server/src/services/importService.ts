@@ -1,16 +1,65 @@
 import { Types } from "mongoose";
 import ExcelJS from "exceljs";
+import * as XLS from "xlsx";
 import { Account } from "../models/Account";
 import { Category } from "../models/Category";
 import { Transaction } from "../models/Transaction";
+import { ImportBatch } from "../models/ImportBatch";
+import { ImportCategoryRule } from "../models/ImportCategoryRule";
 import { HttpError } from "../middleware/errorHandler";
 
 export interface ImportResult {
+  batchId: string | null;
   total: number;
   imported: number;
   failed: { row: number; error: string }[];
   createdCategories: string[];
   createdAccounts: string[];
+  learnedRules: number;
+  recurringDuplicates: ImportRecurringDuplicate[];
+}
+
+export interface ImportRecurringDuplicate {
+  row: number;
+  date: string;
+  time: string | null;
+  amount: number;
+  type: "income" | "expense" | "transfer";
+  currency: string;
+  note: string;
+}
+
+export interface ImportPreviewRow {
+  row: number;
+  date: string;
+  time: string | null;
+  type: "income" | "expense" | "transfer";
+  amount: number;
+  currency: string;
+  account: string;
+  toAccount: string;
+  category: string;
+  payee: string;
+  note: string;
+  tags: string[];
+  suggestedCategory: string;
+  groupKey: string;
+  merchantKey: string;
+  bank: string;
+  categorySource: "file" | "remembered" | "suggested" | "none";
+}
+
+export interface ImportPreview {
+  fileName: string;
+  total: number;
+  sourceTotal: number;
+  sourceAmountTotal: number;
+  convertedAmountTotal: number;
+  recurringDuplicateAmountTotal: number;
+  bank: string | null;
+  rows: ImportPreviewRow[];
+  failed: { row: number; error: string }[];
+  recurringDuplicates: ImportRecurringDuplicate[];
 }
 
 /**
@@ -19,7 +68,7 @@ export interface ImportResult {
  * auto-detects a ';' delimiter (common in Excel exports from some locales).
  */
 export function parseCsv(input: string): string[][] {
-  const text = input.replace(/^﻿/, ""); // strip UTF-8 BOM
+  const text = input.replace(/^\uFEFF/, ""); // strip UTF-8 BOM
   const nl = text.indexOf("\n");
   const firstLine = nl === -1 ? text : text.slice(0, nl);
   const delimiter = firstLine.includes(";") && !firstLine.includes(",") ? ";" : ",";
@@ -85,9 +134,23 @@ const HEADER_ALIASES: Record<string, string> = {
   notes: "note",
   description: "note",
   tags: "tags",
+  bank: "bank",
+  narration: "note",
+  remarks: "note",
+  "transaction details": "note",
+  "transaction description": "note",
+  particulars: "note",
+  "withdrawal amt.": "withdrawal",
+  "withdrawal amt": "withdrawal",
+  "debit amount": "withdrawal",
+  debit: "withdrawal",
+  "deposit amt.": "deposit",
+  "deposit amt": "deposit",
+  "credit amount": "deposit",
+  credit: "deposit",
 };
 
-const REQUIRED = ["date", "type", "amount", "account"] as const;
+const REQUIRED = ["date", "type", "amount"] as const;
 
 // Palette for auto-created categories so they're visually distinct.
 const CATEGORY_COLORS = [
@@ -109,16 +172,52 @@ function parseDate(raw: string): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+function parseImportDate(raw: string, bankStatement: boolean): Date | null {
+  const text = raw.trim();
+  if (bankStatement) {
+    const dmy = text.match(/^(\d{2})\/(\d{2})\/(\d{2})$/);
+    if (dmy) return parseDate(`${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}-${dmy[2]}-${dmy[1]}`);
+  }
+  return parseDate(text);
+}
+
+function importDateKey(raw: string, parsed: Date, bankStatement: boolean, timeZone: string): string {
+  const text = raw.trim();
+  const isoDate = text.match(/^(\d{4}-\d{2}-\d{2})(?:$|T)/);
+  if (isoDate && !text.includes("T")) return isoDate[1];
+  const dmy = bankStatement ? text.match(/^(\d{2})\/(\d{2})\/(\d{2})$/) : null;
+  if (dmy) return `${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  return calendarDateKey(parsed, timeZone);
+}
+
+function calendarDateKey(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function importTime(raw: string, date: Date, timeZone: string): string | null {
+  if (!/(?:T|\s)\d{1,2}:\d{2}/.test(raw)) return null;
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone, hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(date);
+}
+
 /** Stringify an ExcelJS cell value into the plain text our row mapper expects. */
 function cellToString(v: unknown): string {
   if (v == null) return "";
-  if (v instanceof Date) return v.toISOString().slice(0, 10);
+  if (v instanceof Date) {
+    const iso = v.toISOString();
+    return iso.slice(11, 23) === "00:00:00.000" ? iso.slice(0, 10) : iso;
+  }
   if (typeof v === "object") {
     const o = v as Record<string, unknown>;
     if (Array.isArray(o.richText)) {
       return (o.richText as { text?: string }[]).map((r) => r.text ?? "").join("");
     }
-    if ("result" in o) return cellToString(o.result); // formula → its computed value
+    if ("result" in o) return cellToString(o.result); // formula â†’ its computed value
     if ("text" in o) return cellToString(o.text); // hyperlink
     if ("error" in o) return "";
     return "";
@@ -152,22 +251,341 @@ export async function xlsxToRows(buffer: Buffer): Promise<string[][]> {
 export async function importTransactionsCsv(
   text: string,
   userId: string,
-  defaultCurrency = "INR"
+  defaultCurrency = "INR",
+  fileName = "transactions.csv"
 ): Promise<ImportResult> {
-  return importRows(parseCsv(text), userId, defaultCurrency);
+  return importRows(parseCsv(text), userId, defaultCurrency, fileName);
 }
 
-/** Import transactions from a raw .xlsx workbook buffer. */
+/** Import transactions from a raw .xls or .xlsx workbook buffer. */
 export async function importTransactionsXlsx(
   buffer: Buffer,
   userId: string,
-  defaultCurrency = "INR"
+  defaultCurrency = "INR",
+  fileName = "transactions.xlsx"
 ): Promise<ImportResult> {
-  return importRows(await xlsxToRows(buffer), userId, defaultCurrency);
+  const rows = fileName.toLowerCase().endsWith(".xls") ? xlsToRows(buffer) : await xlsxToRows(buffer);
+  return importRows(rows, userId, defaultCurrency, fileName);
 }
 
+/** Parse app exports and recognized bank statements without writing data. */
+export async function previewTransactionsCsv(text: string, fileName: string, userId: string, timeZone = "UTC"): Promise<ImportPreview> {
+  return previewRows(parseCsv(text), fileName, userId, timeZone);
+}
+
+export async function previewTransactionsXlsx(buffer: Buffer, fileName: string, userId: string, timeZone = "UTC"): Promise<ImportPreview> {
+  return previewRows(fileName.toLowerCase().endsWith(".xls") ? xlsToRows(buffer) : await xlsxToRows(buffer), fileName, userId, timeZone);
+}
+
+/** Read legacy .xls and modern .xlsx bank workbooks into a string matrix. */
+function xlsToRows(buffer: Buffer): string[][] {
+  const workbook = XLS.read(buffer, { type: "buffer", cellDates: true });
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  if (!sheet) return [];
+  return XLS.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: "" }).map((row) =>
+    row.map((cell) => {
+      if (!(cell instanceof Date)) return String(cell ?? "").trim();
+      const iso = cell.toISOString();
+      return iso.slice(11, 23) === "00:00:00.000" ? iso.slice(0, 10) : iso;
+    })
+  ).filter((row) => row.some((cell) => cell !== ""));
+}
+
+/** Commit the reviewed preview rows through the same validation/import path. */
+export async function commitImportPreview(
+  input: unknown,
+  userId: string,
+  defaultCurrency = "INR",
+  fileName = "reviewed-import.csv",
+  learnRulesInput: unknown = [],
+  totalOverride?: number,
+  previewFailed: { row: number; error: string }[] = [],
+  previewRecurringDuplicates: ImportRecurringDuplicate[] = []
+): Promise<ImportResult> {
+  if (!Array.isArray(input) || input.length > 5000) throw new HttpError(400, "Invalid import rows");
+  const headers = ["Date", "Type", "Amount", "Currency", "Account", "To Account", "Category", "Payee", "Note", "Tags", "Bank"];
+  const rows = [headers];
+  for (const value of input) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Invalid import row");
+    const row = value as Record<string, unknown>;
+    const tags = Array.isArray(row.tags) ? row.tags.map(String).join(",") : String(row.tags ?? "");
+    rows.push([
+      String(row.date ?? ""), String(row.type ?? ""), String(row.amount ?? ""), String(row.currency ?? ""),
+      String(row.account ?? ""), String(row.toAccount ?? ""), String(row.category ?? ""),
+      String(row.payee ?? ""), String(row.note ?? ""), tags, String(row.bank ?? "*"),
+    ]);
+  }
+  const learnRules = Array.isArray(learnRulesInput) ? learnRulesInput : [];
+  const result = await importRows(rows, userId, defaultCurrency, fileName, learnRules);
+  if (Number.isInteger(totalOverride) && (totalOverride as number) >= rows.length - 1) result.total = totalOverride as number;
+  result.failed = [...previewFailed, ...result.failed];
+  result.recurringDuplicates = previewRecurringDuplicates;
+  if (result.batchId && Number.isInteger(totalOverride)) {
+    await ImportBatch.updateOne(
+      { _id: result.batchId, user: new Types.ObjectId(userId) },
+      { $set: { total: totalOverride, failed: result.failed.length + previewRecurringDuplicates.length } }
+    );
+  }
+  return result;
+}
+
+export function normalizeMerchantKey(note: string, payee: string): string {
+  const raw = (payee || note).trim().toUpperCase();
+  if (!raw) return "";
+  if (/^(?:ATW|ATM)\b/.test(raw) || /CASH WITHDRAWAL/.test(raw)) return "ATM CASH WITHDRAWAL";
+  if (/^ACH\s+D\b/.test(raw) && /CAPFLOAT/.test(raw)) return "ACH D-TP EMANDATE CAPFLOAT";
+  // IDFC uses slash-delimited UPI/IMPS/NEFT narrations with a reference ID
+  // before the counterparty. Prefer the counterparty segment explicitly.
+  const idfcNarration = raw.match(/^UPI\/(?:DR|CR)\/[^/]+\/([^/]+)/) ??
+    raw.match(/^IMPS-OPM\/[^/]+\/([^/]+)/) ??
+    raw.match(/^NEFT\/[^/]+\/([^/]+)/);
+  const readableRaw = idfcNarration?.[1] ?? raw;
+  // Keep readable merchant/counterparty text and discard UPI handles, masked IDs,
+  // IFSC/bank codes, long reference numbers, and generic payment channel tails.
+  const parts = readableRaw.replace(/^(?:UPI|IMPS|NEFT|RTGS|POS|NACH|ACH)[\s*:/-]*/i, "")
+    .split(/[-|/]+/).map((part) => part.replace(/\*/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const generic = /^(PAYMENT FROM PHONE|PAYMENT FROM MOBILE|PAYMENT|TRANSFER|UPI|IMPS|NEFT|RTGS|P2P|VIA RAZORPAY|PAY VIA RAZORPAY|INB|MOB|REF(?:ERENCE)?\s*\d*)$/;
+  const readable = parts.filter((part) => !generic.test(part) && !/^[A-Z0-9*._+-]*\d[A-Z0-9*._+-]*$/.test(part) && !/^[A-Z]{4}0[A-Z0-9]{6,}$/.test(part));
+  let merchant = readable[0] ?? "";
+  // Some narrations put channel words before the merchant (e.g. AUTOPAY-Netflix).
+  if (/^(AUTOPAY|MANDATE|CARD|POS)$/i.test(merchant)) merchant = readable.slice(1).find((p) => !/^(AUTOPAY|MANDATE|CARD|POS)$/i.test(p)) ?? "";
+  merchant = merchant.replace(/[^A-Z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  if (merchant.length < 3 || /^(PAYMENT|TRANSFER|CASH|UPI|IMPS|NEFT|RTGS|ATM)$/.test(merchant)) return "";
+  return merchant.slice(0, 100);
+}
+
+interface BankAdapter {
+  id: string;
+  account: string;
+  matches(headers: string[]): boolean;
+  date(headers: string[]): number;
+  description(headers: string[]): number;
+  debit(headers: string[]): number;
+  credit(headers: string[]): number;
+}
+
+const BANK_ADAPTERS: BankAdapter[] = [
+  {
+    id: "HDFC", account: "HDFC Bank",
+    matches: (h) => h.some((x) => x === "date" || x.includes("transaction date")) && h.some((x) => /narration/.test(x)) && h.some((x) => /withdrawal/.test(x)) && h.some((x) => /deposit/.test(x)),
+    date: (h) => h.findIndex((x) => x === "date" || x.includes("transaction date")),
+    description: (h) => h.findIndex((x) => /narration/.test(x)),
+    debit: (h) => h.findIndex((x) => /withdrawal/.test(x)),
+    credit: (h) => h.findIndex((x) => /deposit/.test(x)),
+  },
+  {
+    id: "IDFC", account: "IDFC FIRST Bank",
+    matches: (h) => h.some((x) => x === "date" || x.includes("transaction date")) && h.some((x) => /particulars|transaction details|transaction description/.test(x)) && h.some((x) => /debit/.test(x)) && h.some((x) => /credit/.test(x)),
+    date: (h) => h.findIndex((x) => x === "date" || x.includes("transaction date")),
+    description: (h) => h.findIndex((x) => /particulars|transaction details|transaction description/.test(x)),
+    debit: (h) => h.findIndex((x) => /debit/.test(x)),
+    credit: (h) => h.findIndex((x) => /credit/.test(x)),
+  },
+];
+
+async function previewRows(rows: string[][], fileName: string, userId: string, timeZone: string): Promise<ImportPreview> {
+  if (!rows.length) throw new HttpError(400, "The file is empty");
+  const bankHeaderIndex = rows.findIndex((r) => BANK_ADAPTERS.some((adapter) => adapter.matches(r.map((x) => x.trim().toLowerCase()))));
+  const headerLabels = bankHeaderIndex >= 0 ? rows[bankHeaderIndex].map((x) => x.trim().toLowerCase()) : [];
+  const bankAdapter = BANK_ADAPTERS.find((adapter) => adapter.matches(headerLabels));
+  const bankStatement = Boolean(bankAdapter);
+  const headerIndex = bankStatement ? bankHeaderIndex : 0;
+  const header = rows[headerIndex].map((h) => h.trim().toLowerCase());
+  const col: Record<string, number> = {};
+  header.forEach((h, i) => {
+    const key = HEADER_ALIASES[h];
+    if (key && !(key in col)) col[key] = i;
+  });
+  if (bankStatement) {
+    col.date = bankAdapter!.date(header);
+    col.note = bankAdapter!.description(header);
+    col.withdrawal = bankAdapter!.debit(header);
+    col.deposit = bankAdapter!.credit(header);
+  } else {
+    const missing = REQUIRED.filter((r) => !(r in col));
+    if (missing.length) throw new HttpError(400, `Missing required column(s): ${missing.join(", ")}`);
+  }
+
+  let safeTimeZone = timeZone;
+  try { new Intl.DateTimeFormat("en", { timeZone: safeTimeZone }); }
+  catch { safeTimeZone = "UTC"; }
+  const [rules, categories] = await Promise.all([
+    ImportCategoryRule.find({ user: new Types.ObjectId(userId) }).lean(),
+    Category.find({ user: new Types.ObjectId(userId) }).select("_id name type").lean(),
+  ]);
+  const categoryById = new Map(categories.map((category) => [String(category._id), category]));
+  const ruleByKey = new Map(rules.map((rule) => [`${rule.bank ?? "*"}|${rule.type}|${rule.currency}|${rule.merchantKey}`, rule]));
+  const bankName = bankAdapter?.id ?? "";
+  const start = headerIndex + 1;
+  const sourceDateKeys = rows.slice(start).flatMap((source) => {
+    const raw = source[col.date] ?? "";
+    const date = parseImportDate(raw, bankStatement);
+    return date ? [importDateKey(raw, date, bankStatement, safeTimeZone)] : [];
+  }).sort();
+  let recurringKeys = new Set<string>();
+  if (sourceDateKeys.length) {
+    const from = new Date(`${sourceDateKeys[0]}T00:00:00.000Z`);
+    const to = new Date(`${sourceDateKeys[sourceDateKeys.length - 1]}T00:00:00.000Z`);
+    from.setUTCDate(from.getUTCDate() - 1);
+    to.setUTCDate(to.getUTCDate() + 2);
+    const recurringTransactions = await Transaction.find({
+      user: new Types.ObjectId(userId), recurring: { $ne: null }, date: { $gte: from, $lt: to },
+    }).select("date amount type currency").lean();
+    recurringKeys = new Set(recurringTransactions.map((transaction) =>
+      `${calendarDateKey(new Date(transaction.date), safeTimeZone)}|${transaction.type}|${Math.round(transaction.amount * 100)}|${String(transaction.currency || "INR").toUpperCase()}`
+    ));
+  }
+  const preview: ImportPreview = {
+    fileName, total: 0, sourceTotal: 0, sourceAmountTotal: 0, convertedAmountTotal: 0, recurringDuplicateAmountTotal: 0,
+    bank: bankAdapter?.id ?? null,
+    rows: [], failed: [], recurringDuplicates: [],
+  };
+  for (let i = start; i < rows.length; i += 1) {
+    const source = rows[i];
+    const cell = (key: string) => (key in col ? (source[col[key]] ?? "").trim() : "");
+    if (bankStatement && source.some((v) => /^(?:STATEMENT SUMMARY|TOTAL\b|END OF THE STATEMENT)/i.test(v.trim()))) break;
+    if (bankStatement && /^(\*|opening balance|closing balance|brought forward|carried forward)/i.test(cell("note"))) continue;
+    const bankDebit = bankStatement ? parseAmount(cell("withdrawal")) : 0;
+    const bankCredit = bankStatement ? parseAmount(cell("deposit")) : 0;
+    if (bankStatement && bankDebit === 0 && bankCredit === 0) continue;
+    if (bankStatement) {
+      preview.sourceTotal += 1;
+      preview.sourceAmountTotal += bankDebit > 0 ? bankDebit : bankCredit;
+    }
+    if (!source.some((v) => v.trim())) continue;
+    if (!bankStatement && headerIndex === 0 && source === rows[0]) continue;
+    if (!bankStatement) preview.sourceTotal += 1;
+    const line = i + 1;
+    try {
+      let rawDate = cell("date");
+      const date = parseImportDate(rawDate, bankStatement);
+      if (!date) throw new Error(`Invalid date "${cell("date")}"`);
+      const dateKey = importDateKey(rawDate, date, bankStatement, safeTimeZone);
+
+      let type = cell("type").toLowerCase();
+      let amountText = cell("amount");
+      let account = cell("account");
+      let toAccount = cell("toAccount");
+      let category = cell("category");
+      let payee = cell("payee");
+      let note = cell("note");
+      let currency = cell("currency") || "INR";
+      let tagsRaw = cell("tags");
+      if (bankStatement) {
+        const withdrawal = parseAmount(cell("withdrawal"));
+        const deposit = parseAmount(cell("deposit"));
+        if (withdrawal > 0) { type = "expense"; amountText = String(withdrawal); }
+        else if (deposit > 0) { type = "income"; amountText = String(deposit); }
+        else throw new Error("Missing withdrawal or deposit amount");
+        account = bankAdapter!.account;
+        note = cell("note");
+        currency = "INR";
+      }
+      if (!( ["income", "expense", "transfer"] as string[]).includes(type)) {
+        throw new Error(`Invalid type "${type}"`);
+      }
+      const amount = parseAmount(amountText);
+      if (!(amount > 0)) throw new Error(`Invalid amount "${amountText}"`);
+      if (!bankStatement) preview.sourceAmountTotal += amount;
+      const duplicateKey = `${dateKey}|${type}|${Math.round(amount * 100)}|${currency.toUpperCase()}`;
+      if (recurringKeys.has(duplicateKey)) {
+        preview.total += 1;
+        preview.recurringDuplicateAmountTotal += amount;
+        preview.recurringDuplicates.push({
+          row: line,
+          date: dateKey,
+          time: importTime(rawDate, date, safeTimeZone),
+          amount,
+          type: type as ImportRecurringDuplicate["type"],
+          currency,
+          note,
+        });
+        continue;
+      }
+      if (type === "transfer" && !toAccount) throw new Error("Transfer is missing a To Account");
+      if (type === "transfer") category = "";
+      const merchantKey = normalizeMerchantKey(note, payee);
+      const legacyMerchantKey = merchantKey ? `UPI:${merchantKey}` : "";
+      const rule = type === "transfer" || !merchantKey ? undefined :
+        ruleByKey.get(`${bankName}|${type}|${currency.toUpperCase()}|${merchantKey}`) ??
+        ruleByKey.get(`*|${type}|${currency.toUpperCase()}|${merchantKey}`) ??
+        // Earlier app versions stored UPI merchants with a `UPI:` prefix and
+        // no bank scope. Keep those user-confirmed choices working.
+        ruleByKey.get(`*|${type}|${currency.toUpperCase()}|${legacyMerchantKey}`);
+      const remembered = rule?.category ? categoryById.get(String(rule.category)) : undefined;
+      const heuristic = suggestCategory(note, payee, type, bankName);
+      const suggestedCategory = category || remembered?.name || (rule ? "" : heuristic);
+      const categorySource: ImportPreviewRow["categorySource"] = category
+        ? "file"
+        : rule
+          ? (remembered ? "remembered" : "none")
+          : heuristic ? "suggested" : "none";
+      preview.total += 1;
+      preview.convertedAmountTotal += amount;
+      preview.rows.push({
+        row: line,
+        date: dateKey,
+        time: importTime(rawDate, date, safeTimeZone),
+        type: type as ImportPreviewRow["type"],
+        amount,
+        currency,
+        account,
+        toAccount,
+        category: category || suggestedCategory,
+        payee,
+        note,
+        tags: tagsRaw ? tagsRaw.split(/[\s,]+/).filter(Boolean) : [],
+        suggestedCategory,
+        groupKey: importGroupKey(note, payee),
+        merchantKey,
+        bank: bankName || "*",
+        categorySource,
+      });
+    } catch (e) {
+      preview.total += 1;
+      preview.failed.push({ row: line, error: e instanceof Error ? e.message : "Invalid row" });
+    }
+  }
+  if (preview.total === 0) throw new HttpError(400, "No transaction rows found in the file");
+  return preview;
+}
+
+/** Conservative merchant memory curated from docs/hdfc-category-memory.md. */
+const SAFE_CATEGORY_MEMORY: { category: string; pattern: RegExp }[] = [
+  { category: "Cash Withdrawal", pattern: /\b(?:ATW|ATM)\b|CASH WITHDRAWAL/ },
+  { category: "Food & Dining", pattern: /ZOMATO|SWIGGY|RESTAURANT|CAFE|CAFÉ|CAFAE|CHICKEN|SOUP SHOP|WAFFLE|PIZZA|BURGER KING|MCDONALD|HOTEL|DINE HOUSE|SWEETS|THATTU|MURUGABHAVAN|NANDHANA PALACE|AMIRTHAM|THE PERFECT TEA|SRI MATHA SAGAR|MATHILI|KGN CHICKEN|SHRI GUPTA SWEETS/ },
+  { category: "Health", pattern: /\bHOSP(?:ITAL)?\b|PHARMACY|MEDICAL|CLINIC|APOLLO PHARM/ },
+  { category: "Fuel", pattern: /FUEL|PETROL|HPCL|IOCL|BHARAT PETROLEUM|SOWDAMBI[A-Z]* FUELS|SAKTHI FUELS/ },
+  { category: "Groceries", pattern: /GROCERY|SUPERMARKET|MILK PARLOUR|FARM FRESH|BIGBASKET|RELIANCE FRESH|NANDINI MILK|KPN FARM FRESH/ },
+  { category: "Subscriptions", pattern: /NETFLIX|SPOTIFY|YOUTUBE PREMIUM|GOOGLE PLAY|GOOGLE AUTOPAY/ },
+  { category: "Insurance", pattern: /POLICYBAZAAR|INSURANCE PREMIUM/ },
+  { category: "Personal Loan", pattern: /\bEMI\b|ACH D[\s-]*TP EMANDATE CAPFLOAT/ },
+  { category: "Entertainment", pattern: /PLAYSTATION|STEAM GAMES|XBOX|CINEMA|BOOKMYSHOW/ },
+];
+
+function suggestCategory(note: string, payee: string, type: string, bank: string): string {
+  if (type !== "expense") return "";
+  const text = `${payee} ${note}`.toUpperCase();
+  return (bank ? SAFE_CATEGORY_MEMORY : []).find((rule) => rule.pattern.test(text))?.category ?? "";
+}
+
+function importGroupKey(note: string, payee: string): string {
+  const clean = (payee || note).trim();
+  if (!clean) return "Unlabeled transactions";
+  const merchant = normalizeMerchantKey(clean, "");
+  if (/^ATM CASH WITHDRAWAL$/.test(merchant)) return "ATM cash withdrawals";
+  if (/^ACH D-TP EMANDATE CAPFLOAT$/.test(merchant)) return "Loan or EMI payments";
+  return merchant || "Needs review";
+}
 /** Shared core: map a header + data-row matrix into a user's transactions. */
-async function importRows(rows: string[][], userId: string, defaultCurrency = "INR"): Promise<ImportResult> {
+async function importRows(
+  rows: string[][],
+  userId: string,
+  defaultCurrency = "INR",
+  fileName = "transactions.csv",
+  learnRulesInput: unknown[] = []
+): Promise<ImportResult> {
   const user = new Types.ObjectId(userId);
   if (rows.length < 2) {
     throw new HttpError(400, "The file has a header row but no data rows");
@@ -225,6 +643,19 @@ async function importRows(rows: string[][], userId: string, defaultCurrency = "I
 
   const failed: { row: number; error: string }[] = [];
   const docs: Record<string, unknown>[] = [];
+  const learned = new Map<string, { type: "income" | "expense"; currency: string; merchantKey: string; category: string; bank: string }>();
+  const learnedToSave = new Map<string, { user: Types.ObjectId; type: "income" | "expense"; currency: string; merchantKey: string; category: Types.ObjectId | null; bank: string }>();
+
+  for (const value of learnRulesInput) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const rule = value as Record<string, unknown>;
+    const type = rule.type === "income" || rule.type === "expense" ? rule.type : null;
+    const currency = String(rule.currency ?? "INR").trim().toUpperCase();
+    const merchantKey = String(rule.merchantKey ?? "").trim().slice(0, 120);
+    const bank = String(rule.bank ?? "*").trim().toUpperCase() || "*";
+    if (!type || !merchantKey || !/^[A-Z]{3}$/.test(currency)) continue;
+    learned.set(`${bank}|${type}|${currency}|${merchantKey}`, { type, currency, merchantKey, category: String(rule.category ?? "").trim().slice(0, 80), bank });
+  }
 
   for (let r = 1; r < rows.length; r += 1) {
     const row = rows[r];
@@ -241,8 +672,7 @@ async function importRows(rows: string[][], userId: string, defaultCurrency = "I
       const date = parseDate(cell("date"));
       if (!date) throw new Error(`Invalid date "${cell("date")}"`);
 
-      const accountName = cell("account");
-      if (!accountName) throw new Error("Missing account");
+      const accountName = cell("account") || (accounts[0]?.name ?? "Cash");
       const account = await resolveAccount(accountName);
 
       let toAccount: Types.ObjectId | null = null;
@@ -262,6 +692,24 @@ async function importRows(rows: string[][], userId: string, defaultCurrency = "I
 
       const tagsRaw = cell("tags");
       const tags = tagsRaw ? tagsRaw.split(/[\s,]+/).filter(Boolean) : [];
+      const merchantKey = normalizeMerchantKey(cell("note"), cell("payee"));
+      if ((type === "income" || type === "expense") && merchantKey) {
+        const bank = String(cell("bank") || "*").trim().toUpperCase() || "*";
+        const ruleKey = `${bank}|${type}|${(cell("currency") || defaultCurrency).toUpperCase()}|${merchantKey}`;
+        const rule = learned.get(ruleKey);
+        if (rule) {
+          const key = `${type}:${rule.category.toLowerCase()}`;
+          const categoryId = rule.category ? categoryByKey.get(key) : undefined;
+          const selectedCategoryMatches = cell("category").trim().toLowerCase() === rule.category.toLowerCase();
+          // Persist only choices present on the rows the user confirmed. Empty is
+          // an intentional leave-uncategorized selection.
+          if (selectedCategoryMatches && (!rule.category || categoryId)) {
+            learnedToSave.set(`${rule.bank}|${type}|${rule.currency}|${merchantKey}`, {
+              user, type: type as "income" | "expense", currency: rule.currency, merchantKey, category: categoryId ?? null, bank: rule.bank,
+            });
+          }
+        }
+      }
 
       docs.push({
         user,
@@ -281,13 +729,47 @@ async function importRows(rows: string[][], userId: string, defaultCurrency = "I
     }
   }
 
-  if (docs.length) await Transaction.insertMany(docs);
+  let batchId: Types.ObjectId | null = null;
+  if (docs.length) {
+    batchId = new Types.ObjectId();
+    const batch = await ImportBatch.create({
+      _id: batchId,
+      user,
+      fileName: fileName.slice(0, 255),
+      total: rows.length - 1,
+      imported: docs.length,
+      failed: failed.length,
+      status: "processing",
+    });
+    for (const doc of docs) doc.importBatch = batchId;
+    try {
+      await Transaction.insertMany(docs);
+      batch.status = "complete";
+      await batch.save();
+      if (learnedToSave.size) {
+        await ImportCategoryRule.bulkWrite([...learnedToSave.values()].map((rule) => ({
+          updateOne: {
+            filter: { user: rule.user, type: rule.type, currency: rule.currency, merchantKey: rule.merchantKey, bank: rule.bank },
+            update: { $set: { category: rule.category } },
+            upsert: true,
+          },
+        })));
+      }
+    } catch (error) {
+      batch.status = "incomplete";
+      await batch.save();
+      throw error;
+    }
+  }
 
   return {
+    batchId: batchId ? String(batchId) : null,
     total: rows.length - 1,
     imported: docs.length,
     failed,
     createdCategories: [...new Set(createdCategories)],
     createdAccounts: [...new Set(createdAccounts)],
+    learnedRules: learnedToSave.size,
+    recurringDuplicates: [],
   };
 }

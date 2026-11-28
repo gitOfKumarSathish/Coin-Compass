@@ -590,11 +590,72 @@ export interface OAuthProviders {
 }
 
 export interface ImportResult {
+  batchId: string | null;
   total: number;
   imported: number;
   failed: { row: number; error: string }[];
   createdCategories: string[];
   createdAccounts: string[];
+  learnedRules: number;
+  recurringDuplicates: ImportRecurringDuplicate[];
+}
+
+export interface ImportRecurringDuplicate {
+  row: number;
+  date: string;
+  time: string | null;
+  amount: number;
+  type: "income" | "expense" | "transfer";
+  currency: string;
+  note: string;
+}
+
+export interface ImportPreviewRow {
+  row: number;
+  date: string;
+  time: string | null;
+  type: "income" | "expense" | "transfer";
+  amount: number;
+  currency: string;
+  account: string;
+  toAccount: string;
+  category: string;
+  payee: string;
+  note: string;
+  tags: string[];
+  suggestedCategory: string;
+  groupKey: string;
+  merchantKey: string;
+  bank: string;
+  categorySource: "file" | "remembered" | "suggested" | "none";
+}
+
+export interface ImportPreview {
+  fileName: string;
+  total: number;
+  sourceTotal: number;
+  sourceAmountTotal: number;
+  convertedAmountTotal: number;
+  recurringDuplicateAmountTotal: number;
+  bank: string | null;
+  rows: ImportPreviewRow[];
+  failed: { row: number; error: string }[];
+  recurringDuplicates: ImportRecurringDuplicate[];
+  learnRules?: { type: "income" | "expense"; currency: string; merchantKey: string; category: string; bank: string }[];
+}
+
+export interface ImportBatch {
+  _id: string;
+  fileName: string;
+  total: number;
+  imported: number;
+  failed: number;
+  status: "processing" | "complete" | "incomplete";
+  createdAt: string;
+  revertedAt: string | null;
+  revertedCount: number;
+  active: number;
+  deleted: number;
 }
 
 export interface CurrencyConfig {

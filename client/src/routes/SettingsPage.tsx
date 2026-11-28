@@ -22,6 +22,7 @@ import {
   Sun,
   TriangleAlert,
   Trophy,
+  RotateCcw,
   Upload,
   UserRound,
   Users,
@@ -46,6 +47,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -67,7 +69,13 @@ import { SettingsNav, SettingsSection } from "@/features/settings/SettingsNav";
 import { DeleteAccountDialog } from "@/features/settings/DeleteAccountDialog";
 import { TwoFactorSettings } from "@/features/settings/TwoFactorSettings";
 import { useSendReportEmail } from "@/hooks/useReports";
-import { useImportFile } from "@/hooks/useImport";
+import {
+  useCommitImport,
+  useImportBatches,
+  useImportFile,
+  useRestoreImportBatch,
+  useRevertImportBatch,
+} from "@/hooks/useImport";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -80,7 +88,8 @@ import { useLoans } from "@/hooks/useLoans";
 import { PeopleSection } from "@/features/people/PeopleSection";
 import { GroupsSection } from "@/features/people/GroupsSection";
 import { APP_VERSION } from "@/lib/appInfo";
-import type { ImportResult } from "@/lib/types";
+import type { ImportBatch, ImportPreview, ImportPreviewRow, ImportResult } from "@/lib/types";
+import { formatMoney } from "@/lib/format";
 
 
 /** The page's bands, in the order they appear. Drives the nav and the anchors. */
@@ -138,6 +147,10 @@ export default function SettingsPage() {
   const { t: ts } = useTranslation("settings");
 
   const importFile = useImportFile();
+  const commitImport = useCommitImport();
+  const { data: importBatches = [] } = useImportBatches();
+  const revertImportBatch = useRevertImportBatch();
+  const restoreImportBatch = useRestoreImportBatch();
   const fileRef = useRef<HTMLInputElement>(null);
 
   const [name, setName] = useState("");
@@ -156,6 +169,10 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState("");
   const [newPasswordConfirm, setNewPasswordConfirm] = useState("");
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [previewRows, setPreviewRows] = useState<ImportPreviewRow[]>([]);
+  const [learnedGroups, setLearnedGroups] = useState<Set<string>>(new Set());
+  const [pendingImportRevert, setPendingImportRevert] = useState<ImportBatch | null>(null);
   const [exportFrom, setExportFrom] = useState("");
   const [exportTo, setExportTo] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -290,12 +307,116 @@ export default function SettingsPage() {
     e.target.value = ""; // reset so re-selecting the same file fires onChange again
     if (!file) return;
     try {
-      const result = await importFile.mutateAsync(file);
+      const preview = await importFile.mutateAsync(file);
+      setImportPreview(preview);
+      setLearnedGroups(new Set());
+      setPreviewRows(preview.rows.map((row) => ({
+        ...row,
+        account: row.account || accounts?.[0]?.name || "Cash",
+      })));
+      toast.success(ts("import.previewReady", { count: preview.rows.length }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : ts("import.failed"));
+    }
+  }
+
+  function downloadConvertedCsv() {
+    if (!importPreview || previewRows.length === 0) return;
+    const headers = ["Date", "Type", "Amount", "Currency", "Account", "To Account", "Category", "Payee", "Note", "Tags"];
+    const quote = (value: unknown) => {
+      const text = value == null ? "" : String(value);
+      return /[\",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    };
+    const lines = [
+      headers.map(quote).join(","),
+      ...previewRows.map((row) => [
+        row.time ? new Date(`${row.date}T${row.time}:00`).toISOString() : row.date,
+        row.type, row.amount, row.currency, row.account, row.toAccount,
+        row.category, row.payee, row.note, row.tags.join(" "),
+      ].map(quote).join(",")),
+    ];
+    const blob = new Blob(["\uFEFF", lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${(importPreview.bank || "transactions").toLowerCase()}-converted.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  const previewGroups = useMemo(() => {
+    const groups = new Map<string, { key: string; type: ImportPreviewRow["type"]; name: string; rows: ImportPreviewRow[] }>();
+    for (const row of previewRows) {
+      const key = `${row.type}|${row.currency}|${row.groupKey}`;
+      const group = groups.get(key) ?? { key, type: row.type, name: row.groupKey, rows: [] };
+      group.rows.push(row);
+      groups.set(key, group);
+    }
+    return [...groups.values()].sort((a, b) => {
+      const ac = a.rows.filter((r) => r.category).length;
+      const bc = b.rows.filter((r) => r.category).length;
+      return ac - bc || b.rows.length - a.rows.length || a.name.localeCompare(b.name);
+    });
+  }, [previewRows]);
+  const reconAmount = useMemo(() => previewRows.reduce((sum, row) => sum + row.amount, 0), [previewRows]);
+  const recurringDuplicateAmount = importPreview?.recurringDuplicateAmountTotal ?? 0;
+  const exactReconciliation = Boolean(importPreview && importPreview.failed.length === 0 &&
+    previewRows.length + importPreview.recurringDuplicates.length === importPreview.sourceTotal &&
+    Math.abs(reconAmount + recurringDuplicateAmount - importPreview.sourceAmountTotal) < 0.01);
+
+  function assignPreviewGroup(groupKey: string, category: string) {
+    setLearnedGroups((current) => new Set(current).add(groupKey));
+    setPreviewRows((current) => current.map((row) =>
+      `${row.type}|${row.currency}|${row.groupKey}` === groupKey
+        ? { ...row, category: category === "__none__" ? "" : category, categorySource: "file" }
+        : row
+    ));
+  }
+
+  async function confirmImportPreview() {
+    if (!importPreview || previewRows.length === 0) return;
+    try {
+      const learnRules = previewGroups.flatMap((group) => {
+        const row = group.rows[0];
+        if (!learnedGroups.has(group.key) || !row?.merchantKey || group.type === "transfer") return [];
+        const selected = previewRows.find((candidate) =>
+          `${candidate.type}|${candidate.currency}|${candidate.groupKey}` === group.key
+        );
+        return [{
+          type: group.type as "income" | "expense",
+          currency: row.currency.toUpperCase(),
+          merchantKey: row.merchantKey,
+          category: selected?.category ?? "",
+          bank: row.bank,
+        }];
+      });
+      const result = await commitImport.mutateAsync({ ...importPreview, rows: previewRows, learnRules });
       setImportResult(result);
+      setImportPreview(null);
       if (result.imported > 0) toast.success(ts("import.imported", { count: result.imported }));
       else toast.error(ts("import.noneImported"));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : ts("import.failed"));
+    }
+  }
+
+  async function confirmImportRevert() {
+    if (!pendingImportRevert) return;
+    try {
+      const result = await revertImportBatch.mutateAsync(pendingImportRevert._id);
+      toast.success(ts("import.reverted", { count: result.reverted }));
+      setPendingImportRevert(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : ts("import.revertFailed"));
+    }
+  }
+
+  async function restoreImport(batch: ImportBatch) {
+    try {
+      const result = await restoreImportBatch.mutateAsync(batch._id);
+      toast.success(ts("import.restored", { count: result.restored }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : ts("import.restoreFailed"));
     }
   }
 
@@ -770,11 +891,12 @@ export default function SettingsPage() {
                       {ts("data.downloadSample")}
                     </a>
                   </p>
+                  <p className="text-xs text-muted-foreground">HDFC and IDFC FIRST Bank statements: upload .xls or .xlsx for automatic CSV conversion and review.</p>
                 </div>
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".csv,.xlsx,.xls,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                  accept=".csv,.xls,.xlsx,text/csv,text/plain,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   className="hidden"
                   onChange={onImportFile}
                 />
@@ -786,6 +908,59 @@ export default function SettingsPage() {
                 >
                   <Upload /> {importFile.isPending ? ts("data.importing") : t("actions.import")}
                 </Button>
+              </div>
+
+              <Separator />
+              <div className="space-y-3">
+                <div>
+                  <p className="text-sm font-medium">{ts("import.historyTitle")}</p>
+                  <p className="text-xs text-muted-foreground">{ts("import.historyDescription")}</p>
+                </div>
+                {importBatches.length > 0 ? (
+                    <div className="divide-y rounded-lg border">
+                      {importBatches.map((batch) => (
+                        <div key={batch._id} className="flex flex-wrap items-center justify-between gap-3 p-3">
+                          <div className="min-w-0 space-y-1">
+                            <p className="truncate text-sm font-medium">{batch.fileName}</p>
+                            <p className="text-xs text-muted-foreground">
+                              {format(new Date(batch.createdAt), "dd MMM yyyy, p", { locale: dateFnsLocale() })}
+                              {" · "}{ts("import.batchImported", { count: batch.imported })}
+                              {batch.failed > 0 && <>{" · "}{ts("import.batchFailed", { count: batch.failed })}</>}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {batch.active > 0 && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => setPendingImportRevert(batch)}
+                                disabled={revertImportBatch.isPending}
+                              >
+                                <RotateCcw /> {ts("import.bulkDeleteBatch", { count: batch.active })}
+                              </Button>
+                            )}
+                            {batch.deleted > 0 && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => void restoreImport(batch)}
+                                disabled={restoreImportBatch.isPending}
+                              >
+                                {ts("import.restoreBatch", { count: batch.deleted })}
+                              </Button>
+                            )}
+                            {batch.active === 0 && batch.deleted === 0 && (
+                              <Badge variant="secondary">{ts("import.batchReverted")}</Badge>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                ) : (
+                  <p className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+                    {ts("import.noTrackedBatches")}
+                  </p>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -838,6 +1013,173 @@ export default function SettingsPage() {
       />
 
 
+      {/* Review upload rows before the server writes any transactions. */}
+      <Dialog
+        open={!!importPreview}
+        onOpenChange={(open) => {
+          if (!open && !commitImport.isPending) setImportPreview(null);
+        }}
+      >
+      <DialogContent className="flex max-h-[92vh] max-w-5xl flex-col gap-0 overflow-hidden">
+          <DialogHeader className="shrink-0 pb-3">
+            <DialogTitle>{ts("import.reviewTitle")}</DialogTitle>
+            <DialogDescription>
+              {importPreview && ts("import.reviewDescription", {
+                file: importPreview.fileName,
+                count: previewRows.length,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          {importPreview && (
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-2">
+              <div className="grid grid-cols-3 gap-2 text-center text-sm">
+                <div className="rounded-lg border p-2">
+                  <div className="text-xs text-muted-foreground">{ts("import.reviewRows")}</div>
+                  <div className="font-semibold">{previewRows.length}</div>
+                </div>
+                <div className="rounded-lg border p-2">
+                  <div className="text-xs text-muted-foreground">{ts("import.reviewCategorized")}</div>
+                  <div className="font-semibold text-income">{previewRows.filter((r) => r.category).length}</div>
+                </div>
+                <div className="rounded-lg border p-2">
+                  <div className="text-xs text-muted-foreground">{ts("import.reviewUncategorized")}</div>
+                  <div className="font-semibold">{previewRows.filter((r) => !r.category && r.type !== "transfer").length}</div>
+                </div>
+              </div>
+
+              {importPreview.bank && (
+                <div className={cn("rounded-lg border p-3 text-sm", exactReconciliation ? "border-income/40 bg-income/5" : "border-expense/40 bg-expense/5")}>
+                  <p className="font-medium">{exactReconciliation ? "Statement verified" : "Statement needs review"}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {importPreview.bank} source: {importPreview.sourceTotal} transactions · {formatMoney(importPreview.sourceAmountTotal, { currency: "INR" })}
+                    {" | "}Ready to import: {previewRows.length} · {formatMoney(reconAmount, { currency: "INR" })}
+                    {importPreview.recurringDuplicates.length > 0 && <>{" | "}Already recorded: {importPreview.recurringDuplicates.length} · {formatMoney(recurringDuplicateAmount, { currency: "INR" })}</>}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {exactReconciliation
+                      ? importPreview.recurringDuplicates.length > 0
+                        ? `All ${importPreview.sourceTotal} source transactions are accounted for. ${importPreview.recurringDuplicates.length} matching recurring transaction(s) are omitted to prevent duplicates.`
+                        : "Every detected statement transaction converted successfully, and the transaction count and amount total match."
+                      : `${importPreview.failed.length} rows could not be converted. Import is enabled only when every detected transaction converts and totals match.`}
+                  </p>
+                </div>
+              )}
+
+              {importPreview.recurringDuplicates.length > 0 && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-2 text-xs">
+                  <p className="font-medium">{importPreview.recurringDuplicates.length} {ts("import.recurringDuplicatesTitle")}</p>
+                  <p className="text-muted-foreground">{ts("import.recurringDuplicatesDescription")}</p>
+                  <details className="mt-2 rounded-md border border-amber-500/20 bg-background/40">
+                    <summary className="cursor-pointer px-2 py-1.5 font-medium">{ts("import.showRecurringDuplicates", { count: importPreview.recurringDuplicates.length })}</summary>
+                    <div className="divide-y border-t border-amber-500/20">
+                      {importPreview.recurringDuplicates.map((duplicate) => (
+                        <div key={`${duplicate.row}-${duplicate.date}-${duplicate.amount}`} className="grid gap-1 px-2 py-2 sm:grid-cols-[1fr_auto] sm:items-center">
+                          <div>
+                            <p className="font-medium">{ts("import.row", { row: duplicate.row })} · {format(new Date(`${duplicate.date}T00:00:00`), "dd MMM yyyy", { locale: dateFnsLocale() })} · {duplicate.time ?? ts("import.timeUnavailable")}</p>
+                            {duplicate.note && <p className="text-muted-foreground">{duplicate.note}</p>}
+                          </div>
+                          <span className="font-medium">{formatMoney(duplicate.amount, { currency: duplicate.currency })}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                </div>
+              )}
+
+              <Button variant="outline" size="sm" onClick={downloadConvertedCsv} disabled={previewRows.length === 0}>
+                <Download /> {ts("import.downloadConvertedCsv")}
+              </Button>
+
+              <p className="text-xs text-muted-foreground">{ts("import.groupHint")}</p>
+              <ScrollArea className="h-[48vh] rounded-lg border">
+                <div className="divide-y">
+                  {previewGroups.map((group) => {
+                    const categorySet = new Set(group.rows.map((r) => r.category || "__none__"));
+                    const selected = categorySet.size === 1 ? [...categorySet][0] : "__mixed__";
+                    const typeCategories = (categories ?? []).filter((c) => c.type === group.type);
+                    const available = [...new Set([
+                      ...typeCategories.map((c) => c.name),
+                      ...group.rows.map((r) => r.category).filter(Boolean),
+                      ...group.rows.map((r) => r.suggestedCategory).filter(Boolean),
+                    ])].sort((a, b) => a.localeCompare(b));
+                    const total = group.rows.reduce((sum, row) => sum + row.amount, 0);
+                    return (
+                      <div
+                        key={group.key}
+                        data-testid={`import-group-${(group.rows[0]?.merchantKey || group.name).replace(/[^a-z0-9]+/gi, "-").toLowerCase()}`}
+                        className="grid gap-3 p-3 sm:grid-cols-[minmax(0,1fr)_12rem] sm:items-center"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-medium">{group.name}</span>
+                            <Badge variant="secondary">{group.rows.length}</Badge>
+                            <span className="text-xs text-muted-foreground">{t(`txnType.${group.type}`)}</span>
+                            {group.rows.some((r) => r.categorySource === "remembered") && (
+                              <Badge variant="outline">{ts("import.remembered")}</Badge>
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {formatMoney(total, { currency: group.rows[0]?.currency })}
+                            {group.rows[0]?.note && <> · {group.rows[0].note}</>}
+                          </p>
+                          {group.rows.length > 1 && (
+                            <details className="mt-2 rounded-md border bg-background/40">
+                              <summary className="cursor-pointer px-2 py-1.5 text-xs font-medium">
+                                {ts("import.showGroupTransactions", { count: group.rows.length })}
+                              </summary>
+                              <div className="divide-y border-t">
+                                {group.rows.map((transaction) => (
+                                  <div key={`${transaction.row}-${transaction.date}-${transaction.amount}`} className="grid gap-1 px-2 py-2 text-xs sm:grid-cols-[1fr_auto] sm:items-center">
+                                    <div>
+                                      <p className="font-medium">
+                                        {ts("import.row", { row: transaction.row })} · {format(new Date(`${transaction.date}T00:00:00`), "dd MMM yyyy", { locale: dateFnsLocale() })} · {transaction.time ?? ts("import.timeUnavailable")}
+                                      </p>
+                                      {transaction.note && <p className="text-muted-foreground">{transaction.note}</p>}
+                                    </div>
+                                    <span className="font-medium">{formatMoney(transaction.amount, { currency: transaction.currency })}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                        {group.type === "transfer" ? (
+                          <span className="text-xs text-muted-foreground">{ts("import.transferNoCategory")}</span>
+                        ) : (
+                          <Select value={selected} onValueChange={(value) => assignPreviewGroup(group.key, value)}>
+                            <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="__none__">{ts("import.leaveUncategorized")}</SelectItem>
+                              {selected === "__mixed__" && <SelectItem value="__mixed__">{ts("import.mixedCategories")}</SelectItem>}
+                              {available.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+
+              {importPreview.failed.length > 0 && (
+                <div className="rounded-lg border border-expense/30 p-2 text-xs">
+                  <p className="font-medium text-expense">{ts("import.reviewSkipped", { count: importPreview.failed.length })}</p>
+                  <p className="text-muted-foreground">{importPreview.failed.slice(0, 3).map((f) => `${ts("import.row", { row: f.row })}: ${f.error}`).join(" · ")}</p>
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter className="mt-3 shrink-0 border-t pt-3">
+            <Button variant="outline" onClick={() => setImportPreview(null)} disabled={commitImport.isPending}>
+              {t("actions.cancel")}
+            </Button>
+            <Button onClick={() => void confirmImportPreview()} disabled={commitImport.isPending || previewRows.length === 0 || (Boolean(importPreview?.bank) && !exactReconciliation)}>
+              <Upload /> {commitImport.isPending ? ts("data.importing") : ts("import.commit", { count: previewRows.length })}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Import result dialog */}
       <Dialog open={!!importResult} onOpenChange={(o) => !o && setImportResult(null)}>
         <DialogContent>
@@ -880,6 +1222,11 @@ export default function SettingsPage() {
                   {importResult.createdAccounts.join(", ")}
                 </p>
               )}
+              {importResult.learnedRules > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {ts("import.rulesLearned", { count: importResult.learnedRules })}
+                </p>
+              )}
 
               {importResult.failed.length > 0 && (
                 <div className="space-y-1">
@@ -898,10 +1245,37 @@ export default function SettingsPage() {
                   </ScrollArea>
                 </div>
               )}
+              {importResult.recurringDuplicates.length > 0 && (
+                <p className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-muted-foreground">
+                  {ts("import.recurringDuplicatesResult", { count: importResult.recurringDuplicates.length })}
+                </p>
+              )}
             </div>
           )}
           <DialogFooter>
             <Button onClick={() => setImportResult(null)}>{t("actions.done")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!pendingImportRevert} onOpenChange={(open) => !open && setPendingImportRevert(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{ts("import.bulkDeleteTitle")}</DialogTitle>
+            <DialogDescription>
+              {pendingImportRevert && ts("import.bulkDeleteDescription", {
+                count: pendingImportRevert.active,
+                file: pendingImportRevert.fileName,
+              })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPendingImportRevert(null)}>
+              {t("actions.cancel")}
+            </Button>
+            <Button variant="destructive" onClick={() => void confirmImportRevert()} disabled={revertImportBatch.isPending}>
+              <RotateCcw /> {ts("import.bulkDeleteConfirm")}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

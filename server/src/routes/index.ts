@@ -32,7 +32,14 @@ import * as funds from "../controllers/fundController";
 import * as settings from "../controllers/settingsController";
 import { getDashboard } from "../controllers/dashboardController";
 import { exportCsv } from "../controllers/exportController";
-import { importFile } from "../controllers/importController";
+import {
+  commitImport,
+  importFile,
+  listImportBatches,
+  previewImportFile,
+  revertImportBatch,
+  restoreImportBatch,
+} from "../controllers/importController";
 
 const router = Router();
 
@@ -100,6 +107,11 @@ router.get("/categories", asyncHandler(categories.listCategories));
 router.post("/categories", asyncHandler(categories.createCategory));
 router.patch("/categories/:id", asyncHandler(categories.updateCategory));
 router.delete("/categories/:id", asyncHandler(categories.deleteCategory));
+
+// Transaction file imports, grouped so a completed upload can be undone safely.
+router.get("/import/batches", asyncHandler(listImportBatches));
+router.post("/import/batches/:id/revert", asyncHandler(revertImportBatch));
+router.post("/import/batches/:id/restore", asyncHandler(restoreImportBatch));
 
 // Transactions
 router.get("/transactions", asyncHandler(transactions.listTransactions));
@@ -264,6 +276,8 @@ router.delete("/settings/wealth-passcode", asyncHandler(requireWealthAccess), as
 
 // Export / Import
 router.get("/export/csv", asyncHandler(exportCsv));
+router.post("/import/preview", express.raw({ type: () => true, limit: "10mb" }), asyncHandler(previewImportFile));
+router.post("/import/commit", asyncHandler(commitImport));
 router.post(
   "/import",
   express.raw({ type: () => true, limit: "10mb" }),
