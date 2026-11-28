@@ -311,10 +311,7 @@ export default function SettingsPage() {
       const preview = await importFile.mutateAsync({ file, password });
       setImportPreview(preview);
       setLearnedGroups(new Set());
-      setPreviewRows(preview.rows.map((row) => ({
-        ...row,
-        account: row.account || accounts?.[0]?.name || "Cash",
-      })));
+      setPreviewRows(preview.rows);
       toast.success(ts("import.previewReady", { count: preview.rows.length }));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : ts("import.failed"));
@@ -371,6 +368,12 @@ export default function SettingsPage() {
       `${row.type}|${row.currency}|${row.groupKey}` === groupKey
         ? { ...row, category: category === "__none__" ? "" : category, categorySource: "file" }
         : row
+    ));
+  }
+
+  function assignPreviewAccount(groupKey: string, account: string) {
+    setPreviewRows((current) => current.map((row) =>
+      `${row.type}|${row.currency}|${row.groupKey}` === groupKey ? { ...row, account } : row
     ));
   }
 
@@ -1104,6 +1107,12 @@ export default function SettingsPage() {
                       ...group.rows.map((r) => r.suggestedCategory).filter(Boolean),
                     ])].sort((a, b) => a.localeCompare(b));
                     const total = group.rows.reduce((sum, row) => sum + row.amount, 0);
+                    const accountSet = new Set(group.rows.map((row) => row.account || "__none__"));
+                    const selectedAccount = accountSet.size === 1 ? [...accountSet][0] : "__mixed__";
+                    const accountOptions = [...new Set([
+                      ...(accounts ?? []).map((account) => account.name),
+                      ...group.rows.map((row) => row.account).filter(Boolean),
+                    ])];
                     return (
                       <div
                         key={group.key}
@@ -1147,6 +1156,15 @@ export default function SettingsPage() {
                         {group.type === "transfer" ? (
                           <span className="text-xs text-muted-foreground">{ts("import.transferNoCategory")}</span>
                         ) : (
+                          <div className="space-y-2">
+                          <Select value={selectedAccount} onValueChange={(value) => assignPreviewAccount(group.key, value)}>
+                            <SelectTrigger className="h-9"><SelectValue placeholder="Choose account" /></SelectTrigger>
+                            <SelectContent>
+                              {selectedAccount === "__none__" && <SelectItem value="__none__" disabled>Choose account</SelectItem>}
+                              {selectedAccount === "__mixed__" && <SelectItem value="__mixed__" disabled>Multiple accounts</SelectItem>}
+                              {accountOptions.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
                           <Select value={selected} onValueChange={(value) => assignPreviewGroup(group.key, value)}>
                             <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                             <SelectContent>
@@ -1155,6 +1173,7 @@ export default function SettingsPage() {
                               {available.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
                             </SelectContent>
                           </Select>
+                          </div>
                         )}
                       </div>
                     );
@@ -1174,7 +1193,7 @@ export default function SettingsPage() {
             <Button variant="outline" onClick={() => setImportPreview(null)} disabled={commitImport.isPending}>
               {t("actions.cancel")}
             </Button>
-            <Button onClick={() => void confirmImportPreview()} disabled={commitImport.isPending || previewRows.length === 0 || (Boolean(importPreview?.bank) && !exactReconciliation)}>
+            <Button onClick={() => void confirmImportPreview()} disabled={commitImport.isPending || previewRows.length === 0 || previewRows.some((row) => !row.account) || (Boolean(importPreview?.bank) && !exactReconciliation)}>
               <Upload /> {commitImport.isPending ? ts("data.importing") : ts("import.commit", { count: previewRows.length })}
             </Button>
           </DialogFooter>

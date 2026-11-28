@@ -420,6 +420,7 @@ interface BankAdapter {
   credit(headers: string[]): number;
   signedAmount?: (headers: string[]) => number;
   accountColumn?: (headers: string[]) => number;
+  directionColumn?: (headers: string[]) => number;
 }
 
 const BANK_ADAPTERS: BankAdapter[] = [
@@ -433,7 +434,7 @@ const BANK_ADAPTERS: BankAdapter[] = [
   },
   {
     id: "IDFC", account: "IDFC FIRST Bank",
-    matches: (h) => h.some((x) => x === "date" || x.includes("transaction date")) && h.some((x) => /particulars|transaction details|transaction description/.test(x)) && h.some((x) => /debit/.test(x)) && h.some((x) => /credit/.test(x)),
+    matches: (h) => h.some((x) => x === "date" || x.includes("transaction date")) && h.some((x) => /particulars|transaction details|transaction description/.test(x)) && h.some((x) => /^(?:debit|debit amount|withdrawal amt?\.?|dr)$/.test(x)) && h.some((x) => /^(?:credit|credit amount|deposit amt?\.?|cr)$/.test(x)),
     date: (h) => h.findIndex((x) => x === "date" || x.includes("transaction date")),
     description: (h) => h.findIndex((x) => /particulars|transaction details|transaction description/.test(x)),
     debit: (h) => h.findIndex((x) => /debit/.test(x)),
@@ -457,6 +458,16 @@ const BANK_ADAPTERS: BankAdapter[] = [
     signedAmount: (h) => h.findIndex((x) => x === "amount"),
     accountColumn: (h) => h.findIndex((x) => /your account/.test(x)),
   },
+  {
+    id: "PHONEPE", account: "",
+    matches: (h) => h.some((x) => x === "date") && h.some((x) => /transaction details/.test(x)) && h.some((x) => /transaction type/.test(x)) && h.some((x) => /credit\/debit instrument/.test(x)) && h.some((x) => x === "amount"),
+    date: (h) => h.findIndex((x) => x === "date"),
+    description: (h) => h.findIndex((x) => /transaction details/.test(x)),
+    debit: () => -1,
+    credit: () => -1,
+    signedAmount: (h) => h.findIndex((x) => x === "amount"),
+    directionColumn: (h) => h.findIndex((x) => /transaction type/.test(x)),
+  },
 ];
 
 async function previewRows(rows: string[][], fileName: string, userId: string, timeZone: string): Promise<ImportPreview> {
@@ -479,6 +490,7 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
     col.deposit = bankAdapter!.credit(header);
     if (bankAdapter!.signedAmount) col.signedAmount = bankAdapter!.signedAmount(header);
     if (bankAdapter!.accountColumn) col.sourceAccount = bankAdapter!.accountColumn(header);
+    if (bankAdapter!.directionColumn) col.direction = bankAdapter!.directionColumn(header);
   } else {
     const missing = REQUIRED.filter((r) => !(r in col));
     if (missing.length) throw new HttpError(400, `Missing required column(s): ${missing.join(", ")}`);
@@ -523,7 +535,8 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
     const cell = (key: string) => (key in col ? (source[col[key]] ?? "").trim() : "");
     if (bankStatement && source.some((v) => /^(?:STATEMENT SUMMARY|TOTAL\b|END OF THE STATEMENT)/i.test(v.trim()))) break;
     if (bankStatement && /^(\*|opening balance|closing balance|brought forward|carried forward)/i.test(cell("note"))) continue;
-    const signedAmount = bankStatement && bankAdapter!.signedAmount ? Number(cell("signedAmount").replace(/[^0-9.-]/g, "")) : null;
+    let signedAmount = bankStatement && bankAdapter!.signedAmount ? Number(cell("signedAmount").replace(/[^0-9.-]/g, "")) : null;
+    if (signedAmount !== null && bankAdapter!.directionColumn && /^(?:DEBIT|DR)$/i.test(cell("direction"))) signedAmount = -Math.abs(signedAmount);
     const bankDebit = bankStatement ? signedAmount !== null ? Math.max(0, -signedAmount) : parseAmount(cell("withdrawal")) : 0;
     const bankCredit = bankStatement ? signedAmount !== null ? Math.max(0, signedAmount) : parseAmount(cell("deposit")) : 0;
     if (bankStatement && bankDebit === 0 && bankCredit === 0) continue;
