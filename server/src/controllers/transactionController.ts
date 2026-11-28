@@ -14,6 +14,9 @@ import { reverseHoldingContribution } from "../services/depositService";
 import { splitIdForTransaction, unlinkSplitForTransaction } from "../services/splitService";
 import { userId } from "../middleware/auth";
 import { HttpError } from "../middleware/errorHandler";
+import { ImportCategoryRule } from "../models/ImportCategoryRule";
+import { Category } from "../models/Category";
+import { normalizeMerchantKey } from "../services/importService";
 
 const POPULATE = [
   { path: "account", select: "name color icon currency" },
@@ -404,6 +407,20 @@ export async function updateTransaction(req: Request, res: Response) {
     await unlinkSplitForTransaction(uid, prevSplit);
   }
   await txn.save();
+
+  // A user correction on an imported merchant is a confirmed signal for the
+  // shared importer memory. Only the category label is shared.
+  if (txn.importBatch && (txn.type === "income" || txn.type === "expense")) {
+    const merchantKey = normalizeMerchantKey(txn.note ?? "", txn.payee ?? "");
+    if (merchantKey) {
+      const category = txn.category ? await Category.findOne({ _id: txn.category, user: uid }).select("name").lean() : null;
+      await ImportCategoryRule.updateOne(
+        { user: null, type: txn.type, currency: String(txn.currency || "INR").toUpperCase(), merchantKey, bank: "*" },
+        { $set: { category: null, categoryName: category?.name ?? "" } },
+        { upsert: true }
+      );
+    }
+  }
 
   const populated = await txn.populate(POPULATE);
   res.json(populated);

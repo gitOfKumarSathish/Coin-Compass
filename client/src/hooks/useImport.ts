@@ -8,13 +8,14 @@ import type { ImportBatch, ImportPreview, ImportResult } from "@/lib/types";
  */
 export function useImportFile() {
   return useMutation({
-    mutationFn: async (file: File) =>
+    mutationFn: async ({ file, password }: { file: File; password?: string }) =>
       (
         await api.post<ImportPreview>("/import/preview", file, {
           headers: {
             "Content-Type": file.type || "application/octet-stream",
             "X-Upload-Filename": file.name,
             "X-Client-Timezone": Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+            ...(password ? { "X-PDF-Password": password } : {}),
           },
         })
       ).data,

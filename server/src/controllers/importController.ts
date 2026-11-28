@@ -6,6 +6,7 @@ import {
   importTransactionsXlsx,
   previewTransactionsCsv,
   previewTransactionsXlsx,
+  previewTransactionsPdf,
 } from "../services/importService";
 import { userId } from "../middleware/auth";
 import { HttpError } from "../middleware/errorHandler";
@@ -53,7 +54,10 @@ export async function previewImportFile(req: Request, res: Response) {
   const name = uploadName(req, isExcelWorkbook(buf) ? "transactions.xlsx" : "transactions.csv");
   const isSpreadsheet = isExcelWorkbook(buf) || /\.xlsx?$/i.test(name);
   const timeZone = req.header("x-client-timezone") || "UTC";
-  const preview = isSpreadsheet
+  const isPdf = /\.pdf$/i.test(name) || (buf[0] === 0x25 && buf.subarray(1, 4).toString("ascii") === "PDF");
+  const preview = isPdf
+    ? await previewTransactionsPdf(buf, name, userId(req), timeZone, req.header("x-pdf-password"))
+    : isSpreadsheet
     ? await previewTransactionsXlsx(buf, name, userId(req), timeZone)
     : await previewTransactionsCsv(buf.toString("utf8"), name, userId(req), timeZone);
   res.json(preview);

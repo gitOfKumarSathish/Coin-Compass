@@ -38,6 +38,7 @@
     "node-cron": "^3.0.3",
     "nodemailer": "^9.0.3",
     "otplib": "^13.4.1",
+    "pdfjs-dist": "^2.16.105",
     "qrcode": "^1.5.4",
     "xlsx": "^0.18.5",
     "zod": "^3.24.1"

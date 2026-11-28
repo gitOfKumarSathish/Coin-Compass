@@ -1,6 +1,7 @@
 import { Types } from "mongoose";
 import ExcelJS from "exceljs";
 import * as XLS from "xlsx";
+import pdfjs from "pdfjs-dist/legacy/build/pdf.js";
 import { Account } from "../models/Account";
 import { Category } from "../models/Category";
 import { Transaction } from "../models/Transaction";
@@ -175,8 +176,11 @@ function parseDate(raw: string): Date | null {
 function parseImportDate(raw: string, bankStatement: boolean): Date | null {
   const text = raw.trim();
   if (bankStatement) {
-    const dmy = text.match(/^(\d{2})\/(\d{2})\/(\d{2})$/);
-    if (dmy) return parseDate(`${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}-${dmy[2]}-${dmy[1]}`);
+    const dmy = text.match(/^(\d{2})[/-](\d{2})[/-](\d{2}|\d{4})$/);
+    if (dmy) {
+      const year = dmy[3].length === 2 ? `${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}` : dmy[3];
+      return parseDate(`${year}-${dmy[2]}-${dmy[1]}`);
+    }
   }
   return parseDate(text);
 }
@@ -185,8 +189,8 @@ function importDateKey(raw: string, parsed: Date, bankStatement: boolean, timeZo
   const text = raw.trim();
   const isoDate = text.match(/^(\d{4}-\d{2}-\d{2})(?:$|T)/);
   if (isoDate && !text.includes("T")) return isoDate[1];
-  const dmy = bankStatement ? text.match(/^(\d{2})\/(\d{2})\/(\d{2})$/) : null;
-  if (dmy) return `${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  const dmy = bankStatement ? text.match(/^(\d{2})[/-](\d{2})[/-](\d{2}|\d{4})$/) : null;
+  if (dmy) return `${dmy[3].length === 2 ? `${Number(dmy[3]) < 70 ? "20" : "19"}${dmy[3]}` : dmy[3]}-${dmy[2]}-${dmy[1]}`;
   return calendarDateKey(parsed, timeZone);
 }
 
@@ -231,7 +235,11 @@ export async function xlsxToRows(buffer: Buffer): Promise<string[][]> {
   // Cast sidesteps @types/node's generic Buffer vs exceljs's Buffer typing; exceljs
   // accepts a Node Buffer at runtime.
   await wb.xlsx.load(buffer as unknown as ArrayBuffer);
-  const ws = wb.worksheets[0];
+  const ws = wb.worksheets.find((sheet) => {
+    const headers: string[] = [];
+    sheet.getRow(1).eachCell({ includeEmpty: true }, (cell, column) => { headers[column - 1] = cellToString(cell.value).trim().toLowerCase(); });
+    return BANK_ADAPTERS.some((adapter) => adapter.matches(headers));
+  }) ?? wb.worksheets[0];
   if (!ws) return [];
   const colCount = ws.columnCount;
   const rows: string[][] = [];
@@ -277,10 +285,57 @@ export async function previewTransactionsXlsx(buffer: Buffer, fileName: string, 
   return previewRows(fileName.toLowerCase().endsWith(".xls") ? xlsToRows(buffer) : await xlsxToRows(buffer), fileName, userId, timeZone);
 }
 
+/** Extract the Federal Bank table from a password-protected PDF using its column positions. */
+export async function previewTransactionsPdf(buffer: Buffer, fileName: string, userId: string, timeZone = "UTC", password?: string): Promise<ImportPreview> {
+  let rows: string[][];
+  try {
+    const document = await pdfjs.getDocument({ data: buffer, password, useSystemFonts: true }).promise;
+    rows = [["Federal Bank Date", "Narration", "Withdrawal Amt.", "Deposit Amt.", "Balance"]];
+    for (let number = 1; number <= document.numPages; number += 1) {
+      const content = await (await document.getPage(number)).getTextContent();
+      const lines = new Map<number, { x: number; text: string }[]>();
+      for (const item of content.items) {
+        if (!("str" in item)) continue;
+        const y = Math.round(item.transform[5] * 10) / 10;
+        const line = lines.get(y) ?? [];
+        line.push({ x: item.transform[4], text: item.str.trim() });
+        lines.set(y, line);
+      }
+      const ordered = [...lines.entries()].sort((a, b) => b[0] - a[0]).map(([, items]) => items.sort((a, b) => a.x - b.x));
+      for (const line of ordered) {
+        const dateCell = line.find((item) => item.x < 70 && /^\d{2}-[A-Z]{3}-\d{4}$/i.test(item.text));
+        const description = line.filter((item) => item.x >= 120 && item.x < 265).map((item) => item.text).filter(Boolean).join(" ");
+        if (!dateCell) {
+          if (description && rows.length > 1 && line[0]?.x >= 120 && line[0]?.x < 265) rows[rows.length - 1][1] += ` ${description}`;
+          continue;
+        }
+        const amounts = line.filter((item) => item.x >= 410 && item.x < 520 && /^\d[\d,]*\.\d{2}$/.test(item.text));
+        const withdrawal = amounts.find((item) => item.x < 470)?.text ?? "";
+        const deposit = amounts.find((item) => item.x >= 470)?.text ?? "";
+        const balance = line.find((item) => item.x >= 518 && item.x < 560 && /^\d[\d,]*\.\d{2}$/.test(item.text))?.text ?? "";
+        rows.push([dateCell.text, description, withdrawal, deposit, balance]);
+      }
+    }
+  } catch {
+    throw new HttpError(400, "Could not open this PDF. Check its password, or export the statement as CSV/XLSX.");
+  }
+  if (rows.length === 1) throw new HttpError(400, "This PDF has no readable Federal Bank transaction rows. Scanned statements need OCR.");
+  for (const row of rows.slice(1)) {
+    const parts = row[0].match(/^(\d{2})-([A-Z]{3})-(\d{4})$/i);
+    if (parts) row[0] = `${parts[3]}-${String(new Date(`${parts[2]} 1, 2000`).getMonth() + 1).padStart(2, "0")}-${parts[1]}`;
+  }
+  return previewRows(rows, fileName, userId, timeZone);
+}
+
 /** Read legacy .xls and modern .xlsx bank workbooks into a string matrix. */
 function xlsToRows(buffer: Buffer): string[][] {
   const workbook = XLS.read(buffer, { type: "buffer", cellDates: true });
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  const sheet = workbook.SheetNames.map((name) => workbook.Sheets[name]).find((candidate) => {
+    if (!candidate) return false;
+    const matrix = XLS.utils.sheet_to_json<unknown[]>(candidate, { header: 1, raw: true, defval: "" });
+    const headers = (matrix[0] ?? []).map((cell) => String(cell ?? "").trim().toLowerCase());
+    return BANK_ADAPTERS.some((adapter) => adapter.matches(headers));
+  }) ?? workbook.Sheets[workbook.SheetNames[0]];
   if (!sheet) return [];
   return XLS.utils.sheet_to_json<unknown[]>(sheet, { header: 1, raw: true, defval: "" }).map((row) =>
     row.map((cell) => {
@@ -363,6 +418,8 @@ interface BankAdapter {
   description(headers: string[]): number;
   debit(headers: string[]): number;
   credit(headers: string[]): number;
+  signedAmount?: (headers: string[]) => number;
+  accountColumn?: (headers: string[]) => number;
 }
 
 const BANK_ADAPTERS: BankAdapter[] = [
@@ -381,6 +438,24 @@ const BANK_ADAPTERS: BankAdapter[] = [
     description: (h) => h.findIndex((x) => /particulars|transaction details|transaction description/.test(x)),
     debit: (h) => h.findIndex((x) => /debit/.test(x)),
     credit: (h) => h.findIndex((x) => /credit/.test(x)),
+  },
+  {
+    id: "FEDERAL", account: "Federal Bank",
+    matches: (h) => h.some((x) => x === "date" || x.includes("transaction date") || x.includes("federal bank date")) && h.some((x) => /narration|particulars|description/.test(x)) && h.some((x) => /debit|withdrawal/.test(x)) && h.some((x) => /credit|deposit/.test(x)),
+    date: (h) => h.findIndex((x) => x === "date" || x.includes("transaction date") || x.includes("federal bank date")),
+    description: (h) => h.findIndex((x) => /narration|particulars|description/.test(x)),
+    debit: (h) => h.findIndex((x) => /debit|withdrawal/.test(x)),
+    credit: (h) => h.findIndex((x) => /credit|deposit/.test(x)),
+  },
+  {
+    id: "PAYTM", account: "Paytm",
+    matches: (h) => h.some((x) => x === "date") && h.some((x) => /transaction details/.test(x)) && h.some((x) => x === "amount") && h.some((x) => /your account/.test(x)),
+    date: (h) => h.findIndex((x) => x === "date"),
+    description: (h) => h.findIndex((x) => /transaction details/.test(x)),
+    debit: () => -1,
+    credit: () => -1,
+    signedAmount: (h) => h.findIndex((x) => x === "amount"),
+    accountColumn: (h) => h.findIndex((x) => /your account/.test(x)),
   },
 ];
 
@@ -402,6 +477,8 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
     col.note = bankAdapter!.description(header);
     col.withdrawal = bankAdapter!.debit(header);
     col.deposit = bankAdapter!.credit(header);
+    if (bankAdapter!.signedAmount) col.signedAmount = bankAdapter!.signedAmount(header);
+    if (bankAdapter!.accountColumn) col.sourceAccount = bankAdapter!.accountColumn(header);
   } else {
     const missing = REQUIRED.filter((r) => !(r in col));
     if (missing.length) throw new HttpError(400, `Missing required column(s): ${missing.join(", ")}`);
@@ -411,7 +488,7 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
   try { new Intl.DateTimeFormat("en", { timeZone: safeTimeZone }); }
   catch { safeTimeZone = "UTC"; }
   const [rules, categories] = await Promise.all([
-    ImportCategoryRule.find({ user: new Types.ObjectId(userId) }).lean(),
+    ImportCategoryRule.find({ $or: [{ user: new Types.ObjectId(userId) }, { user: null }] }).lean(),
     Category.find({ user: new Types.ObjectId(userId) }).select("_id name type").lean(),
   ]);
   const categoryById = new Map(categories.map((category) => [String(category._id), category]));
@@ -446,8 +523,9 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
     const cell = (key: string) => (key in col ? (source[col[key]] ?? "").trim() : "");
     if (bankStatement && source.some((v) => /^(?:STATEMENT SUMMARY|TOTAL\b|END OF THE STATEMENT)/i.test(v.trim()))) break;
     if (bankStatement && /^(\*|opening balance|closing balance|brought forward|carried forward)/i.test(cell("note"))) continue;
-    const bankDebit = bankStatement ? parseAmount(cell("withdrawal")) : 0;
-    const bankCredit = bankStatement ? parseAmount(cell("deposit")) : 0;
+    const signedAmount = bankStatement && bankAdapter!.signedAmount ? Number(cell("signedAmount").replace(/[^0-9.-]/g, "")) : null;
+    const bankDebit = bankStatement ? signedAmount !== null ? Math.max(0, -signedAmount) : parseAmount(cell("withdrawal")) : 0;
+    const bankCredit = bankStatement ? signedAmount !== null ? Math.max(0, signedAmount) : parseAmount(cell("deposit")) : 0;
     if (bankStatement && bankDebit === 0 && bankCredit === 0) continue;
     if (bankStatement) {
       preview.sourceTotal += 1;
@@ -473,12 +551,12 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
       let currency = cell("currency") || "INR";
       let tagsRaw = cell("tags");
       if (bankStatement) {
-        const withdrawal = parseAmount(cell("withdrawal"));
-        const deposit = parseAmount(cell("deposit"));
+        const withdrawal = bankAdapter!.signedAmount ? bankDebit : parseAmount(cell("withdrawal"));
+        const deposit = bankAdapter!.signedAmount ? bankCredit : parseAmount(cell("deposit"));
         if (withdrawal > 0) { type = "expense"; amountText = String(withdrawal); }
         else if (deposit > 0) { type = "income"; amountText = String(deposit); }
         else throw new Error("Missing withdrawal or deposit amount");
-        account = bankAdapter!.account;
+        account = (bankAdapter!.accountColumn ? cell("sourceAccount") : "") || bankAdapter!.account;
         note = cell("note");
         currency = "INR";
       }
@@ -514,12 +592,18 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
         // no bank scope. Keep those user-confirmed choices working.
         ruleByKey.get(`*|${type}|${currency.toUpperCase()}|${legacyMerchantKey}`);
       const remembered = rule?.category ? categoryById.get(String(rule.category)) : undefined;
+      const sharedName = rule?.categoryName ?? "";
+      const sharedCategoryExists = categories.some((candidate) => candidate.type === type && candidate.name.trim().toLowerCase() === sharedName.trim().toLowerCase());
+      const rememberedName = remembered?.name ?? (sharedCategoryExists ? sharedName : "");
       const heuristic = suggestCategory(note, payee, type, bankName);
-      const suggestedCategory = category || remembered?.name || (rule ? "" : heuristic);
+      const statementCategory = bankStatement ? categoryFromStatementTags(tagsRaw, type, categories.map((item) => item.name)) : "";
+      const suggestedCategory = category || statementCategory || rememberedName || (rule ? "" : heuristic);
       const categorySource: ImportPreviewRow["categorySource"] = category
         ? "file"
+        : statementCategory
+          ? "file"
         : rule
-          ? (remembered ? "remembered" : "none")
+          ? (rememberedName ? "remembered" : "none")
           : heuristic ? "suggested" : "none";
       preview.total += 1;
       preview.convertedAmountTotal += amount;
@@ -549,6 +633,26 @@ async function previewRows(rows: string[][], fileName: string, userId: string, t
   }
   if (preview.total === 0) throw new HttpError(400, "No transaction rows found in the file");
   return preview;
+}
+
+function categoryFromStatementTags(tags: string, type: string, categoryNames: string[]): string {
+  if (type !== "expense" || !tags) return "";
+  const labels = tags.split(/[\s,]+/).map((tag) => tag.replace(/^#+/, "").replace(/[^\p{L}\p{N}& ]/gu, " ").trim().toLowerCase()).filter(Boolean);
+  const aliases: Record<string, string[]> = {
+    food: ["food & dining", "food", "dining"],
+    groceries: ["groceries", "grocery"],
+    fuel: ["fuel", "transport"],
+    health: ["health", "medical"],
+    shopping: ["shopping", "personal"],
+    bills: ["bills & utilities", "bills", "utilities"],
+    entertainment: ["entertainment"],
+  };
+  for (const label of labels) {
+    const match = categoryNames.find((name) => name.trim().toLowerCase() === label) ??
+      categoryNames.find((name) => (aliases[label] ?? []).includes(name.trim().toLowerCase()));
+    if (match) return match;
+  }
+  return "";
 }
 
 /** Conservative merchant memory curated from docs/hdfc-category-memory.md. */
@@ -644,7 +748,7 @@ async function importRows(
   const failed: { row: number; error: string }[] = [];
   const docs: Record<string, unknown>[] = [];
   const learned = new Map<string, { type: "income" | "expense"; currency: string; merchantKey: string; category: string; bank: string }>();
-  const learnedToSave = new Map<string, { user: Types.ObjectId; type: "income" | "expense"; currency: string; merchantKey: string; category: Types.ObjectId | null; bank: string }>();
+  const learnedToSave = new Map<string, { type: "income" | "expense"; currency: string; merchantKey: string; category: Types.ObjectId | null; categoryName: string; bank: string }>();
 
   for (const value of learnRulesInput) {
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
@@ -705,7 +809,8 @@ async function importRows(
           // an intentional leave-uncategorized selection.
           if (selectedCategoryMatches && (!rule.category || categoryId)) {
             learnedToSave.set(`${rule.bank}|${type}|${rule.currency}|${merchantKey}`, {
-              user, type: type as "income" | "expense", currency: rule.currency, merchantKey, category: categoryId ?? null, bank: rule.bank,
+              type: type as "income" | "expense", currency: rule.currency, merchantKey, category: categoryId ?? null,
+              categoryName: rule.category, bank: rule.bank,
             });
           }
         }
@@ -749,8 +854,9 @@ async function importRows(
       if (learnedToSave.size) {
         await ImportCategoryRule.bulkWrite([...learnedToSave.values()].map((rule) => ({
           updateOne: {
-            filter: { user: rule.user, type: rule.type, currency: rule.currency, merchantKey: rule.merchantKey, bank: rule.bank },
-            update: { $set: { category: rule.category } },
+            // Shared, global consensus memory: write only after a confirmed import.
+            filter: { user: null, type: rule.type, currency: rule.currency, merchantKey: rule.merchantKey, bank: rule.bank },
+            update: { $set: { category: null, categoryName: rule.categoryName } },
             upsert: true,
           },
         })));

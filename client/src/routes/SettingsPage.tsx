@@ -307,7 +307,8 @@ export default function SettingsPage() {
     e.target.value = ""; // reset so re-selecting the same file fires onChange again
     if (!file) return;
     try {
-      const preview = await importFile.mutateAsync(file);
+      const password = file.name.toLowerCase().endsWith(".pdf") ? window.prompt("If this PDF is password protected, enter its password:") ?? undefined : undefined;
+      const preview = await importFile.mutateAsync({ file, password });
       setImportPreview(preview);
       setLearnedGroups(new Set());
       setPreviewRows(preview.rows.map((row) => ({
@@ -891,12 +892,12 @@ export default function SettingsPage() {
                       {ts("data.downloadSample")}
                     </a>
                   </p>
-                  <p className="text-xs text-muted-foreground">HDFC and IDFC FIRST Bank statements: upload .xls or .xlsx for automatic CSV conversion and review.</p>
+                  <p className="text-xs text-muted-foreground">HDFC, IDFC FIRST Bank and Federal Bank statements: upload .xls or .xlsx, or a text-based PDF, for review before import. Scanned PDFs need OCR.</p>
                 </div>
                 <input
                   ref={fileRef}
                   type="file"
-                  accept=".csv,.xls,.xlsx,text/csv,text/plain,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  accept=".csv,.xls,.xlsx,.pdf,text/csv,text/plain,application/pdf,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   className="hidden"
                   onChange={onImportFile}
                 />

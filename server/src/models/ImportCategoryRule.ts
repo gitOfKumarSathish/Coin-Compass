@@ -2,7 +2,10 @@ import { Schema, model, type InferSchemaType } from "mongoose";
 
 const importCategoryRuleSchema = new Schema(
   {
-    user: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    // Shared merchant memory contains only a normalized merchant and a category
+    // label, never a user's transaction or personal category document.
+    user: { type: Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    categoryName: { type: String, default: "", trim: true },
     type: { type: String, enum: ["income", "expense"], required: true },
     currency: { type: String, required: true, uppercase: true, trim: true, default: "INR" },
     merchantKey: { type: String, required: true, trim: true },
