@@ -3,6 +3,7 @@ services:
     image: mongo:latest
     container_name: money-tracker-mongo
     restart: unless-stopped
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     # Publish to the host loopback only. In prod the app talks to Mongo over the
     # internal `traefik` network and doesn't need this, but local dev runs the
     # server on the host (tsx watch) and connects via localhost:27017. Binding to
@@ -14,7 +15,9 @@ services:
     volumes:
       - mongo-data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      # Initialize the single-node replica set on first start; existing database
+      # files remain in the named volume. Multi-document import transactions need it.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongodb:27017'}]}).ok }"]
       interval: 10s
       timeout: 5s
       retries: 5

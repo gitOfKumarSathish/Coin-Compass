@@ -486,7 +486,7 @@ describe("Reports — date-range boundaries", () => {
 
 // =============================================================================
 // DOCUMENTED-BUT-NOT-YET-AUTOMATED findings (see tests/BUGS-FOUND.md)
-// Crash atomicity on standalone Mongo remains deployment-specific.
+// Import atomicity is covered in export-import.spec.ts using transaction rollback.
 // =============================================================================
 describe("Known gaps — tracked", () => {
   it("[fixed B5] net worth converts account balances using the user's base currency rates", async () => {
@@ -497,7 +497,6 @@ describe("Known gaps — tracked", () => {
     const summary = (await H(u).get("/reports/summary?period=month")).data;
     expect(summary.netWorth).toBeCloseTo(20, 6);
   });
-  it.skip("[GAP B6] import must recover atomically from a process crash between Mongo writes", () => {});
   // B10 resolved as product behavior: IOUs are surfaced in a separate dashboard
   // card with explicit copy that they're excluded from core net worth.
   // [GAP B21] retired: firstDayOfWeek and monthStartDay were removed. Both were

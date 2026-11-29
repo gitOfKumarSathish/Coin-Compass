@@ -902,23 +902,17 @@ async function importRows(
       failed: failed.length,
       status: "processing" as const,
     };
-    const writeBatch = async (session?: ClientSession) => {
+    const writeBatch = async (session: ClientSession) => {
       if (accountDocs.length) {
-        if (session) await Account.insertMany(accountDocs, { session });
-        else await Account.insertMany(accountDocs);
+        await Account.insertMany(accountDocs, { session });
       }
       if (categoryDocs.length) {
-        if (session) await Category.insertMany(categoryDocs, { session });
-        else await Category.insertMany(categoryDocs);
+        await Category.insertMany(categoryDocs, { session });
       }
-      const [batch] = session
-        ? await ImportBatch.create([batchData], { session })
-        : await ImportBatch.create([batchData]);
-      if (session) await Transaction.insertMany(docs, { session });
-      else await Transaction.insertMany(docs);
+      const [batch] = await ImportBatch.create([batchData], { session });
+      await Transaction.insertMany(docs, { session });
       batch.status = "complete";
-      if (session) await batch.save({ session });
-      else await batch.save();
+      await batch.save({ session });
     };
     const session = await mongoose.startSession();
     try {
@@ -927,13 +921,18 @@ async function importRows(
       try {
         await session.withTransaction(() => writeBatch(session));
       } catch (error) {
-        // Local standalone Mongo (including the in-memory API harness) doesn't
-        // support multi-document transactions. Keep it usable with compensating
-        // cleanup; replica-set deployments get crash-atomic commits.
+        // Never fall back to non-transactional writes: on a standalone MongoDB,
+        // fail closed so a process crash cannot leave a partially imported ledger.
         const failure = error as { code?: number; message?: string };
         const unsupported = failure?.code === 20 || /Transaction numbers are only allowed|replica set member or mongos/i.test(failure?.message ?? "");
-        if (!unsupported) throw error;
-        await writeBatch();
+        if (unsupported) {
+          throw new HttpError(
+            503,
+            "Atomic statement imports require MongoDB replica set transaction support",
+            "IMPORT_REQUIRES_REPLICA_SET"
+          );
+        }
+        throw error;
       }
       if (learnedToSave.size) {
         try {

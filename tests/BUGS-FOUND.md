@@ -1,8 +1,8 @@
 # CoinCompass — Bug / Gap Audit
 
-A code-level audit of the financial API, cross-checked with an automated repro suite (`tests/src/api/edge-cases.spec.ts`). Confirmed defects have regression tests; fixes are ordinary passing assertions. The remaining documented gap is crash recovery during imports on standalone MongoDB.
+A code-level audit of the financial API, cross-checked with API and browser regression suites. Confirmed defects have regression tests; fixes are ordinary passing assertions.
 
-**The edge-case suite guards confirmed fixes, including cross-currency net worth, duplicate imports, and TOTP replay. No confirmed accounting mismatch remains in the covered flows; standalone-Mongo crash atomicity remains an infrastructure gap.**
+**The edge-case suite guards confirmed fixes, including cross-currency net worth, duplicate imports, and TOTP replay. Imports require transaction support and fail closed on standalone MongoDB, preventing partial ledger writes.**
 
 Legend: bug = wrong result or data corruption; gap = missing safeguard; improvement = lower-severity issue.
 FIXED = guarded by a passing regression test; OPEN = confirmed and still unresolved.
@@ -17,6 +17,7 @@ FIXED = guarded by a passing regression test; OPEN = confirmed and still unresol
 | **B2** | ✅ | 🔴 high | `controllers/accountController.ts` | Force-deleting an account ran `Transaction.deleteMany`, **bypassing** loan-reversal + credit-cascade → loans kept a wrongly-reduced `outstanding`, credits dangled. **Fixed:** force-delete now reverses each txn's loan payment and cascades its credit before removal. |
 | **B3** | ✅ | 🔴 high | `controllers/transactionController.ts` | Create/edit reject currency mismatches; transfers require source, destination, and transaction currencies to agree. |
 | **B4** | ✅ | 🔴 high | `controllers/reportController.ts`, `exportController.ts` | Reports/export used `date < midnight-of-"to"`, **dropping every transaction on the last day** of the range. **Fixed:** `to` is now inclusive (end = start of next day). |
+| **B6** | ✅ | 🔴 high | `services/importService.ts`, `docker-compose.yml` | Imports could leave partial records after a process crash on standalone Mongo. **Fixed:** imports commit in a MongoDB transaction; unsupported standalone servers return `IMPORT_REQUIRES_REPLICA_SET` without writing the batch. The bundled MongoDB now runs as a single-node replica set. |
 | **B7** | ✅ | 🟠 med | `services/importService.ts` | CSV amount parsing accepts comma-decimal and thousands formats and rejects negative amounts instead of silently flipping them. |
 | **B9** | ✅ | 🟠 med | `services/importService.ts`, `models/ImportBatch.ts` | Re-importing the same transaction rows could duplicate ledger entries. **Fixed:** imports hash the transaction-bearing rows (excluding review-editable category); a unique per-user batch key rejects repeats, including concurrent uploads. |
 | **B11** | ✅ | 🔴 high | `services/recurringService.ts` | Due EMI processing deactivates rules after payoff and prevents extra charges. |
@@ -37,15 +38,10 @@ FIXED = guarded by a passing regression test; OPEN = confirmed and still unresol
 
 ---
 
-## Documented — verified, but need a decision / heavier harness
-
-| ID | Sev | Where | The gap |
-|----|-----|-------|---------|
-| **B6** | 🟠 high | `services/importService.ts` | Imports now use a Mongo transaction where supported, with compensating cleanup on database errors and a safe fallback for standalone Mongo. A process crash during the standalone fallback can still leave partial data; run Mongo as a replica set for crash-atomic imports. |
-
 ### Clarified / retired findings
 
 - **B5:** Fixed using manually maintained rates in Settings. Base currency changes normalize all rates; net worth converts accounts, holdings, liabilities, stocks, funds, and snapshots into the selected base. Stored transaction amounts remain unchanged.
+- **B6:** Unsupported standalone MongoDB connections fail closed with a clear 503 response; no partial import is attempted. The Docker setup and test harness use replica sets so normal imports remain available and atomic.
 - **B10:** IOUs appear in a separate Dashboard credits card with explicit text that they are excluded from core net worth.
 
 - **B8:** Base-currency selection does not rewrite stored transaction amounts. Manually configured rates convert current asset and liability values for net-worth reporting; users maintain those rates in Settings.

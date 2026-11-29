@@ -71,6 +71,11 @@ A polished, full-stack **personal finance manager**. Track accounts and day-to-d
 npm run docker:up      # starts MongoDB on :27017 (+ mongo-express on :8081)
 ```
 
+The bundled MongoDB is a single-node replica set (`rs0`) so statement imports
+can use atomic multi-document transactions. The existing named data volume is
+preserved. Local server development connects through the published localhost
+port; Docker services use the Mongo service name.
+
 ### 2. Install dependencies
 ```bash
 npm run install:all    # installs root, server, and client deps

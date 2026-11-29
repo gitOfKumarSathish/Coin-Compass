@@ -7,7 +7,7 @@ grows you never have to re-check everything by hand.
 
 ## How it works
 
-Everything is **black-box**: the harness boots a throwaway MongoDB and **spawns the
+Everything is **black-box**: the harness boots a throwaway MongoDB replica set and **spawns the
 real server** against it, then tests hit it exactly like a client would (real HTTP,
 real cookies, real middleware and rate limiters). One running stack serves both
 layers.
@@ -44,6 +44,14 @@ npm test                      # all API feature suites → HTML report at report
 npm run test:feature -- user-management   # just one feature (filename filter)
 npm run test:watch            # watch mode
 npm run test:ui               # Vitest UI
+```
+
+The API harness uses a single-node replica set so normal imports exercise MongoDB
+transactions. The standalone safety case is a separate run:
+
+```powershell
+$env:TEST_MONGO_MODE="standalone"
+npx vitest run --config vitest.standalone.config.ts
 ```
 
 Open the report: `npx vite preview --outDir reports/api` (or `npm run test:ui`).

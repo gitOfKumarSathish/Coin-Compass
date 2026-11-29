@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, inject } from "vitest";
+import { MongoClient } from "mongodb";
 import { createVerifiedUser, type TestUser } from "../harness/users";
 
 const csvHeaders = { headers: { "Content-Type": "text/csv" } };
@@ -40,6 +41,35 @@ describe("Import — CSV", () => {
     expect(res.data).toMatchObject({ total: 2, imported: 2 });
     expect(res.data.createdAccounts).toContain("Wallet");
     expect((await u.session.http.get("/transactions")).data.total).toBe(2);
+  });
+
+  it("rolls back the whole import when a ledger write fails after staging new references", async () => {
+    const u = await createVerifiedUser();
+    const client = new MongoClient(inject("mongoUri"));
+    const db = client.db();
+    const marker = "IMPORT_ATOMICITY_TEST_REJECT";
+    await client.connect();
+    try {
+      await db.command({
+        collMod: "transactions",
+        validator: { note: { $ne: marker } },
+        validationLevel: "strict",
+        validationAction: "error",
+      });
+      const csv = [
+        "Date,Type,Amount,Account,Category,Note",
+        `2026-01-15,expense,100,Atomic Test Wallet,Atomic Test Category,${marker}`,
+      ].join("\n");
+      const res = await u.session.http.post("/import", csv, csvHeaders);
+      expect(res.status).not.toBe(200);
+      expect((await u.session.http.get("/transactions")).data.total).toBe(0);
+      expect((await u.session.http.get("/accounts")).data.some((a: any) => a.name === "Atomic Test Wallet")).toBe(false);
+      expect((await u.session.http.get("/categories")).data.some((c: any) => c.name === "Atomic Test Category")).toBe(false);
+      expect((await u.session.http.get("/import/batches")).data).toHaveLength(0);
+    } finally {
+      await db.command({ collMod: "transactions", validator: {}, validationLevel: "off" });
+      await client.close();
+    }
   });
 
   it("reports invalid rows without failing the whole import", async () => {
@@ -123,6 +153,9 @@ describe("Export → Import round-trip", () => {
     const res = await b.session.http.post("/import", csv, csvHeaders);
     expect(res.status).toBe(200);
     expect(res.data.imported).toBe(2);
+    const batches = (await b.session.http.get("/import/batches")).data;
+    expect(batches).toHaveLength(1);
+    expect(batches[0].status).toBe("complete");
     expect((await b.session.http.get("/transactions")).data.total).toBe(2);
   });
 });
